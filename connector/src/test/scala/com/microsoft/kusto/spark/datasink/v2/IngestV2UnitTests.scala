@@ -250,6 +250,18 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     IngestV2DeferredStorageTestProvider.created.get shouldBe 1
   }
 
+  "Asynchronous finalization" should "not impose the synchronous caller-wait deadline" in {
+    val finished = new CountDownLatch(1)
+    try {
+      IngestV2WriterOrchestrator.finalizeWithOptions(
+        options().copy(isAsync = true, timeout = 1.millis)) {
+        try Thread.sleep(25)
+        finally finished.countDown()
+      }
+      finished.getCount shouldBe 0L
+    } finally finished.await(5, TimeUnit.SECONDS) shouldBe true
+  }
+
   it should "not load an unused provider for streaming or storage-only CSV but reject a broken OneLake CSV provider before submission" in {
     val missing = new LazyStorageTokenProvider("missing.StorageTokenProvider", Map.empty)
     val base = Map(
@@ -557,6 +569,41 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     IngestV2RequestProperties
       .build(None, IngestionFormat.CSV, enableTracking = false)
       .getEnableTracking shouldBe false
+  }
+
+  it should "match the legacy SDK properties for default, named and inline CSV mappings" in {
+    val mapper = new com.fasterxml.jackson.databind.ObjectMapper()
+    def values(list: java.util.List[String]): Seq[String] =
+      Option(list).map(_.asScala.toSeq).getOrElse(Seq.empty)
+    for {
+      flush <- Seq(false, true)
+      mappingKind <- Seq("none", "named", "inline")
+      populated <- Seq(false, true)
+    } withClue(s"flush=$flush, mapping=$mappingKind, populated=$populated: ") {
+      val properties = new SparkIngestionProperties(
+        flushImmediately = flush,
+        dropByTags = if (populated) List("drop-1", "drop-2").asJava else null,
+        ingestByTags = if (populated) List("ingest-1").asJava else null,
+        additionalTags = if (populated) List("custom-tag").asJava else null,
+        ingestIfNotExists = if (populated) List("ingest-1").asJava else null,
+        creationTime = if (populated) Instant.parse("2024-02-29T12:34:56.123456789Z") else null,
+        csvMapping = if (mappingKind == "inline") mapping else null,
+        csvMappingNameReference = if (mappingKind == "named") "named mapping" else null)
+      val legacy = properties.toIngestionProperties("db", "table")
+      val v2 = IngestV2RequestProperties.build(Some(properties), IngestionFormat.CSV)
+      Option(v2.getSkipBatching).exists(_.booleanValue()) shouldBe legacy.getFlushImmediately
+      val legacyTags = values(legacy.getAdditionalTags) ++
+        values(legacy.getIngestByTags).map("ingest-by:" + _) ++
+        values(legacy.getDropByTags).map("drop-by:" + _)
+      values(v2.getTags).sorted shouldBe legacyTags.sorted
+      values(v2.getIngestIfNotExists) shouldBe values(legacy.getIngestIfNotExists)
+      Option(v2.getCreationTime).map(_.toInstant) shouldBe
+        Option(legacy.getAdditionalProperties.get("creationTime")).map(Instant.parse)
+      Option(v2.getIngestionMappingReference) shouldBe
+        Option(legacy.getIngestionMapping.getIngestionMappingReference)
+      Option(v2.getIngestionMapping).map(mapper.readTree) shouldBe
+        Option(legacy.getAdditionalProperties.get("ingestionMapping")).map(mapper.readTree)
+    }
   }
 
   "IngestV2StatusTracker" should "succeed only when every blob succeeded" in {

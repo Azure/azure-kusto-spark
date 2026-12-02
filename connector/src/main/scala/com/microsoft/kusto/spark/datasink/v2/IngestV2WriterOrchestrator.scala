@@ -19,11 +19,13 @@ import com.microsoft.kusto.spark.utils.KustoConstants.IngestSkippedTrace
 import com.microsoft.kusto.spark.utils.{
   ContainerProvider,
   ExtendedKustoClient,
+  KustoClientCache,
   KustoIngestionUtils,
   KustoConstants => KCONST,
   KustoDataSourceUtils => KDSU
 }
 import org.apache.http.client.utils.URIBuilder
+import org.apache.spark.SparkContext
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.types.StructType
@@ -31,7 +33,7 @@ import org.apache.spark.sql.types.StructType
 import java.net.URI
 import java.time.{Duration, Instant}
 import scala.concurrent.ExecutionContext.Implicits.global
-import scala.concurrent.{blocking, Await, Future}
+import scala.concurrent.Await
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
@@ -218,27 +220,27 @@ object IngestV2WriterOrchestrator {
         s"(mode: ${options.writeMode}, format: ${plan.format}, upload: ${plan.targets}), " +
         s"requestId: ${options.requestId} ${ctx.batchIdIfExists}")
     if (options.isAsync) {
-      Future {
-        blocking {
+      IngestV2Async
+        .submit("write") {
           try run(plan, ctx, allowFallback = true)
           catch { case fallback: IngestV2FallbackException => onAsyncFallback(fallback) }
         }
-      }.onComplete {
-        case Success(_) =>
-        case Failure(e) =>
-          KDSU.reportExceptionAndThrow(
-            myName,
-            e,
-            "writing data with ingest-v2",
-            ctx.coordinates.clusterUrl,
-            ctx.coordinates.database,
-            ctx.coordinates.table.get,
-            options.requestId,
-            shouldNotThrow = true)
-          KDSU.logError(
-            myName,
-            "The exception is not visible in the driver since we're in async mode")
-      }
+        .onComplete {
+          case Success(_) =>
+          case Failure(e) =>
+            KDSU.reportExceptionAndThrow(
+              myName,
+              e,
+              "writing data with ingest-v2",
+              ctx.coordinates.clusterUrl,
+              ctx.coordinates.database,
+              ctx.coordinates.table.get,
+              options.requestId,
+              shouldNotThrow = true)
+            KDSU.logError(
+              myName,
+              "The exception is not visible in the driver since we're in async mode")
+        }
       KDSU.logInfo(
         myName,
         s"asynchronous write to Kusto table '${ctx.coordinates.table.get}' in progress")
@@ -257,7 +259,7 @@ object IngestV2WriterOrchestrator {
     try {
       val submitted = runJob(plan, ctx, () => dataMayBeSubmitted = true)
       if (transactional) {
-        awaitFinalization(options.timeout) {
+        finalizeWithOptions(options) {
           finalizeTransactional(plan, ctx, submitted.operations, () => commitStarted = true)
         }
       } else {
@@ -269,12 +271,14 @@ object IngestV2WriterOrchestrator {
     } catch {
       // The finalizer may still be moving extents. It owns cleanup; a retry could duplicate data.
       case e: FinalizationTimeoutException => throw e
+      case e: UncertainCommitException => throw e
       case NonFatal(e) =>
         if (ownsStagingTable && !commitStarted) {
           dropStagingTable(ctx)
         }
         val safeToRetry =
-          !commitStarted && (!dataMayBeSubmitted || ownsStagingTable) && !isCacheTimeout(e)
+          !commitStarted && (!dataMayBeSubmitted || ownsStagingTable) &&
+            permitsFallback(e)
         if (allowFallback && safeToRetry) {
           throw new IngestV2FallbackException(
             s"ingest-v2 write failed before any data could reach '${ctx.coordinates.table.get}': $e",
@@ -291,6 +295,43 @@ object IngestV2WriterOrchestrator {
     else if (error.isInstanceOf[IngestV2CacheTimeoutException]) true
     else isCacheTimeout(error.getCause)
 
+  @scala.annotation.tailrec
+  private[kusto] def permitsFallback(error: Throwable): Boolean =
+    if (error == null) true
+    else
+      error match {
+        case _: InterruptedException | _: java.util.concurrent.CancellationException |
+            _: IngestV2CacheTimeoutException | _: FinalizationTimeoutException |
+            _: UncertainCommitException =>
+          false
+        case spark: org.apache.spark.SparkThrowable
+            if Option(spark.getErrorClass).exists(_.startsWith("SPARK_JOB_CANCELLED")) =>
+          false
+        case _ => permitsFallback(error.getCause)
+      }
+
+  private[kusto] final class UncertainCommitException(cause: Throwable)
+      extends IllegalStateException(
+        "The ingest-v2 extent-move job failed after dispatch; the move may still complete. " +
+          "The staging table is preserved. Do not retry without checking the destination.",
+        cause)
+
+  private[kusto] def withFinalizationCleanup(finalize: => Unit)(
+      cleanup: Boolean => Unit): Unit = {
+    var completed = false
+    var uncertain = false
+    try {
+      finalize
+      completed = true
+    } catch {
+      case e: UncertainCommitException =>
+        uncertain = true
+        throw e
+    } finally {
+      if (!uncertain) cleanup(completed)
+    }
+  }
+
   private[v2] final class FinalizationTimeoutException(cause: Throwable)
       extends java.util.concurrent.TimeoutException(
         "Timed out finalizing ingest-v2. Finalization may still complete; its outcome is uncertain. " +
@@ -299,12 +340,37 @@ object IngestV2WriterOrchestrator {
   }
 
   private[v2] def awaitFinalization(timeout: FiniteDuration)(finalize: => Unit): Unit = {
-    val result = Future { blocking { finalize } }
+    val result = IngestV2Async.submit("finalize")(finalize)
     try Await.ready(result, timeout)
     catch {
       case e: java.util.concurrent.TimeoutException => throw new FinalizationTimeoutException(e)
     }
     result.value.get.get
+  }
+
+  private[v2] def finalizeWithOptions(options: WriteOptions)(finalize: => Unit): Unit =
+    if (options.isAsync) finalize
+    else awaitFinalization(options.timeout)(finalize)
+
+  private[kusto] def runFinalizationStep(
+      sparkContext: SparkContext,
+      pollingOnDriver: Boolean,
+      description: String,
+      uncertainCommit: Boolean = false)(driver: () => Unit, executor: () => Unit): Unit = {
+    if (pollingOnDriver) driver()
+    else {
+      val previous = sparkContext.getLocalProperty("spark.job.description")
+      try {
+        sparkContext.setJobDescription(description)
+        try sparkContext.parallelize(Seq(1), numSlices = 1).foreachPartition(_ => executor())
+        catch {
+          case e: InterruptedException if uncertainCommit =>
+            Thread.currentThread().interrupt()
+            throw new UncertainCommitException(e)
+          case NonFatal(e) if uncertainCommit => throw new UncertainCommitException(e)
+        }
+      } finally sparkContext.setJobDescription(previous)
+    }
   }
 
   /** Operations are only kept when they are awaited (transactional writes). */
@@ -396,41 +462,66 @@ object IngestV2WriterOrchestrator {
       return
     }
 
-    var completed = false
-    try {
-      IngestV2ClientCache.withClient(
-        plan.dmUrl,
-        plan.authentication,
-        ConnectorVersion,
-        options.timeout) { client =>
-        IngestV2StatusTracker.waitForCompletion(
-          operations,
-          client,
-          Duration.ofMillis(options.timeout.toMillis),
-          options.requestId)
+    withFinalizationCleanup {
+      val sparkContext = ctx.data.sparkSession.sparkContext
+      val dm = plan.dmUrl
+      val authentication = plan.authentication
+      val poll = () => {
+        if (operations.nonEmpty) {
+          IngestV2ClientCache.withClient(dm, authentication, ConnectorVersion, options.timeout) {
+            client =>
+              IngestV2StatusTracker.waitForCompletion(
+                operations,
+                client,
+                Duration.ofMillis(options.timeout.toMillis),
+                options.requestId)
+          }
+        }
       }
+      runFinalizationStep(sparkContext, options.pollingOnDriver, "Polling on ingestion results")(
+        poll,
+        poll)
 
       if (operations.nonEmpty) {
         KDSU.logInfo(
           myName,
           s"Final ingestion step: Moving extents from '${ctx.tmpTableName}', requestId: " +
             s"${options.requestId}, ${ctx.batchIdIfExists}")
+        val staging = ctx.tmpTableName
+        val crp = ctx.crp
+        val sinkStartTime = ctx.sinkStartTime
+        val engineAuthentication = ctx.authentication
+        val move = (client: ExtendedKustoClient) => {
+          client.executeEngine(
+            coordinates.database,
+            generateTableAlterMergePolicyCommand(
+              staging,
+              allowMerge = false,
+              allowRebuild = false),
+            "alterMergePolicyCommand",
+            crp)
+          client.moveExtents(
+            coordinates.database,
+            staging,
+            coordinates.table.get,
+            crp,
+            options,
+            sinkStartTime)
+        }
         markCommitStarted()
-        ctx.kustoClient.executeEngine(
-          coordinates.database,
-          generateTableAlterMergePolicyCommand(
-            ctx.tmpTableName,
-            allowMerge = false,
-            allowRebuild = false),
-          "alterMergePolicyCommand",
-          ctx.crp)
-        ctx.kustoClient.moveExtents(
-          coordinates.database,
-          ctx.tmpTableName,
-          coordinates.table.get,
-          ctx.crp,
-          options,
-          ctx.sinkStartTime)
+        runFinalizationStep(
+          sparkContext,
+          options.pollingOnDriver,
+          "Moving extents to target table",
+          uncertainCommit = true)(
+          () => move(ctx.kustoClient),
+          () =>
+            move(
+              KustoClientCache.getClient(
+                coordinates.clusterUrl,
+                engineAuthentication,
+                coordinates.ingestionUrl,
+                coordinates.clusterAlias)))
         KDSU.logInfo(
           myName,
           s"write to Kusto table '${coordinates.table.get}' finished successfully " +
@@ -441,10 +532,7 @@ object IngestV2WriterOrchestrator {
           s"write to Kusto table '${coordinates.table.get}' finished with no data written " +
             s"requestId: ${options.requestId} ${ctx.batchIdIfExists}")
       }
-      completed = true
-    } finally {
-      // Like the existing path, the staging table is always dropped once the workers succeeded.
-      // After a failure the drop is best effort, so it cannot hide the original error.
+    } { completed =>
       if (completed) {
         ctx.kustoClient.cleanupIngestionByProducts(
           coordinates.database,

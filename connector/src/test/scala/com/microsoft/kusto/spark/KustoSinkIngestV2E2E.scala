@@ -264,6 +264,28 @@ class KustoSinkIngestV2E2E extends AnyFlatSpec with BeforeAndAfterAll {
     assertSameRows(existingPathTable, table)
   }
 
+  it should "preserve legacy positional CSV binding when schema adjustment is disabled" taggedAs KustoE2E in {
+    import spark.implicits._
+    val df = Seq(("value-b", "value-a"), ("quoted,\"b", "line\na")).toDF("b", "a")
+    val legacy = newTable("positional_legacy")
+    val v2 = newTable("positional_v2")
+    for (table <- Seq(legacy, v2)) {
+      mgmt(s".create table ['$table'] (a:string, b:string)")
+      write(df, table, WriteMode.Transactional, ingestV2 = table == v2)
+    }
+    assertSameRows(legacy, v2)
+    assert(queryStrings(s"['$v2'] | where a == 'value-b' | project b") == Seq("value-a"))
+  }
+
+  it should "preserve legacy timestamp conversion for a non-UTC time zone" taggedAs KustoE2E in {
+    val legacy = newTable("timezone_legacy")
+    val v2 = newTable("timezone_v2")
+    val zone = Map("timeZone" -> "America/Los_Angeles")
+    write(allTypes, legacy, WriteMode.Transactional, ingestV2 = false, extra = zone)
+    write(allTypes, v2, WriteMode.Transactional, extra = zone)
+    assertSameRows(legacy, v2)
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Batching and scale
   // ---------------------------------------------------------------------------------------------
