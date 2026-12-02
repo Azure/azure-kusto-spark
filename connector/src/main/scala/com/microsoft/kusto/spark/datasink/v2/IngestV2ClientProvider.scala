@@ -20,6 +20,7 @@ class IngestV2ClientProvider(
   @volatile private var queuedClientCreated = false
 
   lazy val queuedClient: QueuedIngestClient = {
+    IngestV2SdkLifecycle.validate()
     KDSU.logInfo(myName, s"Creating QueuedIngestClient for DM: $dmUrl")
     val client = QueuedIngestClientBuilder
       .create(dmUrl)
@@ -27,13 +28,14 @@ class IngestV2ClientProvider(
       .withClientDetails(IngestV2ClientProvider.ApplicationName, connectorVersion, "")
       .withConfiguration(new IngestV2ConfigurationCache(dmUrl, authentication))
       .build()
+    IngestV2SdkLifecycle.initialize(client)
     queuedClientCreated = true
     client
   }
 
   def close(): Unit = {
     if (queuedClientCreated) {
-      try queuedClient.close()
+      try IngestV2SdkLifecycle.close(queuedClient)
       catch {
         case e: Exception =>
           KDSU.logDebug(myName, s"Ignoring failure while closing the ingest client: $e")

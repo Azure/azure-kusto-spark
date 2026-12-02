@@ -20,7 +20,8 @@ import reactor.core.publisher.Mono
 
 import java.nio.charset.StandardCharsets
 import java.time.{Instant, OffsetDateTime, ZoneOffset}
-import java.util.Base64
+import java.util.{Base64, UUID, WeakHashMap}
+import java.util.concurrent.Callable
 import scala.util.Try
 
 /**
@@ -33,6 +34,34 @@ import scala.util.Try
  */
 object IngestV2Authentication {
   private val myName = this.getClass.getSimpleName
+
+  private val registrations = new WeakHashMap[Callable[String], UUID]()
+
+  private final class RegisteredCallback(val id: UUID, callback: Callable[String])
+      extends Callable[String]
+      with Serializable {
+    override def call(): String = callback.call()
+    override def hashCode(): Int = id.hashCode()
+    override def equals(other: Any): Boolean = other match {
+      case that: RegisteredCallback => id == that.id
+      case _ => false
+    }
+  }
+
+  /** Preserve a callback registration's identity across Spark task serialization. */
+  private[kusto] def prepare(authentication: KustoAuthentication): KustoAuthentication =
+    authentication match {
+      case auth: KustoTokenProviderAuthentication =>
+        auth.tokenProviderCallback match {
+          case _: RegisteredCallback => auth
+          case callback =>
+            val id = registrations.synchronized {
+              registrations.computeIfAbsent(callback, _ => UUID.randomUUID())
+            }
+            KustoTokenProviderAuthentication(new RegisteredCallback(id, callback))
+        }
+      case other => other
+    }
 
   /**
    * @param dmUrl

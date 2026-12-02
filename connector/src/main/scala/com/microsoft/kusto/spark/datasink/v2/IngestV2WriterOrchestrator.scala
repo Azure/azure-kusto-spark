@@ -4,6 +4,7 @@
 package com.microsoft.kusto.spark.datasink.v2
 
 import com.microsoft.azure.kusto.data.ClientRequestProperties
+import com.fasterxml.jackson.databind.JsonNode
 import com.microsoft.kusto.spark.authentication.KustoAuthentication
 import com.microsoft.kusto.spark.common.KustoCoordinates
 import com.microsoft.kusto.spark.datasink.IngestionFormat.IngestionFormat
@@ -18,17 +19,20 @@ import com.microsoft.kusto.spark.utils.KustoConstants.IngestSkippedTrace
 import com.microsoft.kusto.spark.utils.{
   ContainerProvider,
   ExtendedKustoClient,
+  KustoIngestionUtils,
   KustoConstants => KCONST,
   KustoDataSourceUtils => KDSU
 }
 import org.apache.http.client.utils.URIBuilder
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.types.StructType
 
 import java.net.URI
 import java.time.{Duration, Instant}
 import scala.concurrent.ExecutionContext.Implicits.global
-import scala.concurrent.{blocking, Future}
+import scala.concurrent.{blocking, Await, Future}
+import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 import scala.util.{Failure, Success, Try}
@@ -56,7 +60,8 @@ object IngestV2WriterOrchestrator {
       dmUrl: String,
       config: IngestionConfig,
       targets: UploadTargets,
-      format: IngestionFormat)
+      format: IngestionFormat,
+      authentication: KustoAuthentication)
 
   /** State prepared by KustoWriter for this write. */
   final case class WriteContext(
@@ -120,12 +125,20 @@ object IngestV2WriterOrchestrator {
               format) match {
               case Some(reason) => Left(reason)
               case None =>
-                Try(
+                Try {
+                  if (format == IngestionFormat.CSV && targets.isLake) {
+                    writeOptions.storageTokenProvider.foreach {
+                      case provider: LazyStorageTokenProvider => provider.initialize()
+                      case _ =>
+                    }
+                  }
                   IngestV2ClientCache
-                    .getClient(dm, authentication, ConnectorVersion)
-                    .queuedClient) match {
+                    .withClient(dm, authentication, ConnectorVersion, writeOptions.timeout)(_ =>
+                      ())
+                } match {
+                  case Failure(e: IngestV2CacheTimeoutException) => throw e
                   case Failure(e) => Left(s"could not create the ingest-v2 client: $e")
-                  case Success(_) => Right(Plan(dm, config, targets, format))
+                  case Success(_) => Right(Plan(dm, config, targets, format, authentication))
                 }
             }
           }
@@ -167,6 +180,27 @@ object IngestV2WriterOrchestrator {
     } else {
       requested
     }
+
+  private[kusto] def validateCsvFallback(
+      options: WriteOptions,
+      selected: Option[IngestionFormat],
+      sourceSchema: StructType,
+      targetSchema: Array[JsonNode],
+      runtimeFallback: Boolean = false): Unit = {
+    val identityMapping =
+      options.adjustSchema == SchemaAdjustmentMode.NoAdjustment &&
+        !options.kustoCustomDebugWriteOptions.addSourceLocationTransform &&
+        options.maybeSparkIngestionProperties.forall { properties =>
+          Option(properties.csvMapping).forall(_.isEmpty) &&
+          Option(properties.csvMappingNameReference).forall(_.isEmpty)
+        }
+    val changesBinding = selected.contains(IngestionFormat.CSV) || runtimeFallback
+    if (options.enableIngestV2 && options.writeMode != WriteMode.KustoStreaming &&
+      options.ingestionFormat == IngestionFormat.Parquet &&
+      changesBinding && identityMapping && targetSchema.nonEmpty) {
+      KustoIngestionUtils.forceAdjustSchema(sourceSchema, targetSchema)
+    }
+  }
 
   /**
    * @param onAsyncFallback
@@ -223,7 +257,9 @@ object IngestV2WriterOrchestrator {
     try {
       val submitted = runJob(plan, ctx, () => dataMayBeSubmitted = true)
       if (transactional) {
-        finalizeTransactional(plan, ctx, submitted.operations, () => commitStarted = true)
+        awaitFinalization(options.timeout) {
+          finalizeTransactional(plan, ctx, submitted.operations, () => commitStarted = true)
+        }
       } else {
         KDSU.logInfo(
           myName,
@@ -231,12 +267,14 @@ object IngestV2WriterOrchestrator {
             s"requestId: ${options.requestId} ${ctx.batchIdIfExists}")
       }
     } catch {
+      // The finalizer may still be moving extents. It owns cleanup; a retry could duplicate data.
+      case e: FinalizationTimeoutException => throw e
       case NonFatal(e) =>
         if (ownsStagingTable && !commitStarted) {
           dropStagingTable(ctx)
         }
         val safeToRetry =
-          !commitStarted && (!dataMayBeSubmitted || ownsStagingTable)
+          !commitStarted && (!dataMayBeSubmitted || ownsStagingTable) && !isCacheTimeout(e)
         if (allowFallback && safeToRetry) {
           throw new IngestV2FallbackException(
             s"ingest-v2 write failed before any data could reach '${ctx.coordinates.table.get}': $e",
@@ -245,6 +283,28 @@ object IngestV2WriterOrchestrator {
         }
         throw e
     }
+  }
+
+  @scala.annotation.tailrec
+  private[v2] def isCacheTimeout(error: Throwable): Boolean =
+    if (error == null) false
+    else if (error.isInstanceOf[IngestV2CacheTimeoutException]) true
+    else isCacheTimeout(error.getCause)
+
+  private[v2] final class FinalizationTimeoutException(cause: Throwable)
+      extends java.util.concurrent.TimeoutException(
+        "Timed out finalizing ingest-v2. Finalization may still complete; its outcome is uncertain. " +
+          "Do not retry the write without checking the destination.") {
+    initCause(cause)
+  }
+
+  private[v2] def awaitFinalization(timeout: FiniteDuration)(finalize: => Unit): Unit = {
+    val result = Future { blocking { finalize } }
+    try Await.ready(result, timeout)
+    catch {
+      case e: java.util.concurrent.TimeoutException => throw new FinalizationTimeoutException(e)
+    }
+    result.value.get.get
   }
 
   /** Operations are only kept when they are awaited (transactional writes). */
@@ -257,24 +317,26 @@ object IngestV2WriterOrchestrator {
     val table = if (transactional) ctx.tmpTableName else ctx.coordinates.table.get
 
     if (plan.format == IngestionFormat.Parquet) {
-      val client =
-        IngestV2ClientCache
-          .getClient(plan.dmUrl, ctx.authentication, ConnectorVersion)
-          .queuedClient
-      val operations = IngestV2ParquetWriter.ingestDataFrame(
-        ctx.data,
-        database,
-        table,
-        client,
-        plan.targets.pathFor(0),
-        plan.config.maxBlobsPerBatch,
-        plan.config.maxDataSizeBytes,
-        options,
-        markSubmitted)
+      val operations = IngestV2ClientCache.withClient(
+        plan.dmUrl,
+        plan.authentication,
+        ConnectorVersion,
+        options.timeout) { client =>
+        IngestV2ParquetWriter.ingestDataFrame(
+          ctx.data,
+          database,
+          table,
+          client,
+          plan.targets.pathFor(0),
+          plan.config.maxBlobsPerBatch,
+          plan.config.maxDataSizeBytes,
+          options,
+          markSubmitted)
+      }
       Submitted(if (transactional) operations else Nil, operations.size.toLong)
     } else {
       val dmUrl = plan.dmUrl
-      val authentication = ctx.authentication
+      val authentication = plan.authentication
       val targets = plan.targets
       val maxBlobsPerBatch = plan.config.maxBlobsPerBatch
       val maxBlobSize =
@@ -287,10 +349,12 @@ object IngestV2WriterOrchestrator {
       markSubmitted()
       rdd.foreachPartition { rows: Iterator[InternalRow] =>
         if (rows.hasNext) {
-          val client =
-            IngestV2ClientCache.getClient(dmUrl, authentication, ConnectorVersion).queuedClient
-          val operations = IngestV2QueuedWriter
-            .ingestPartition(
+          val operations = IngestV2ClientCache.withClient(
+            dmUrl,
+            authentication,
+            ConnectorVersion,
+            options.timeout) { client =>
+            IngestV2QueuedWriter.ingestPartition(
               rows,
               schema,
               database,
@@ -301,6 +365,7 @@ object IngestV2WriterOrchestrator {
               maxBlobSize,
               options,
               batchId)
+          }
           submittedCount.add(operations.size.toLong)
           if (transactional) operations.foreach(results.add)
         }
@@ -333,15 +398,17 @@ object IngestV2WriterOrchestrator {
 
     var completed = false
     try {
-      val client =
-        IngestV2ClientCache
-          .getClient(plan.dmUrl, ctx.authentication, ConnectorVersion)
-          .queuedClient
-      IngestV2StatusTracker.waitForCompletion(
-        operations,
-        client,
-        Duration.ofMillis(options.timeout.toMillis),
-        options.requestId)
+      IngestV2ClientCache.withClient(
+        plan.dmUrl,
+        plan.authentication,
+        ConnectorVersion,
+        options.timeout) { client =>
+        IngestV2StatusTracker.waitForCompletion(
+          operations,
+          client,
+          Duration.ofMillis(options.timeout.toMillis),
+          options.requestId)
+      }
 
       if (operations.nonEmpty) {
         KDSU.logInfo(

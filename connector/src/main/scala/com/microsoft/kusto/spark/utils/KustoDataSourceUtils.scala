@@ -573,18 +573,14 @@ object KustoDataSourceUtils {
       .trim
       .toBoolean
 
-    // Loaded only when ingest-v2 is enabled, so the provider can never affect the default path.
     val storageTokenProviderClasspath =
       parameters.getOrElse(KustoSinkOptions.KUSTO_STORAGE_TOKEN_PROVIDER_CLASSPATH, "").trim
     val storageTokenProvider: Option[StorageTokenProvider] =
-      if (enableIngestV2 && storageTokenProviderClasspath.nonEmpty) {
-        val classLoader = Thread.currentThread().getContextClassLoader
-        val provider = classLoader
-          .loadClass(storageTokenProviderClasspath)
-          .getConstructor(parameters.getClass)
-          .newInstance(parameters)
-          .asInstanceOf[StorageTokenProvider]
-        Some(provider)
+      if (enableIngestV2 && writeMode != WriteMode.KustoStreaming && storageTokenProviderClasspath.nonEmpty) {
+        Some(
+          new com.microsoft.kusto.spark.datasink.v2.LazyStorageTokenProvider(
+            storageTokenProviderClasspath,
+            parameters))
       } else {
         None
       }

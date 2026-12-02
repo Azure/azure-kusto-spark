@@ -11,7 +11,7 @@ import com.microsoft.kusto.spark.authentication.KustoAuthentication
 import com.microsoft.kusto.spark.utils.{KustoDataSourceUtils => KDSU}
 
 import java.time.Duration
-import java.util.concurrent.{ConcurrentHashMap, TimeUnit, TimeoutException}
+import java.util.concurrent.{TimeUnit, TimeoutException}
 import scala.util.{Failure, Success, Try}
 
 /**
@@ -48,9 +48,25 @@ object IngestV2ConfigurationProvider {
       error: Option[Throwable],
       refreshAtNanos: Long)
 
-  private val configCache = new ConcurrentHashMap[CacheKey, CachedEntry]()
-  private val locks = new ConcurrentHashMap[CacheKey, Object]()
-  private val configClients = new ConcurrentHashMap[CacheKey, ConfigurationClient]()
+  private final class Entry(key: CacheKey) {
+    var cached: CachedEntry = _
+    private var created = false
+    lazy val client: ConfigurationClient = {
+      IngestV2SdkLifecycle.validate()
+      val result = new ConfigurationClient(
+        key.dmUrl,
+        IngestV2Authentication.createTokenCredential(key.authentication, key.dmUrl),
+        false,
+        new ClientDetails(IngestV2ClientProvider.ApplicationName, KDSU.clientName, ""),
+        null,
+        null)
+      created = true
+      result
+    }
+    def close(): Unit = if (created) IngestV2SdkLifecycle.close(client)
+  }
+
+  private val entries = new IngestV2BoundedCache[CacheKey, Entry](128, new Entry(_), _.close())
 
   /** Returns the configuration, or the reason it could not be read. */
   def getConfiguration(
@@ -67,12 +83,9 @@ object IngestV2ConfigurationProvider {
     load(dmUrl, authentication).map(_.response)
 
   private def load(dmUrl: String, authentication: KustoAuthentication): Try[Loaded] = {
-    val key = CacheKey(dmUrl, authentication)
-    fresh(configCache.get(key)).getOrElse {
-      locks.computeIfAbsent(key, _ => new Object).synchronized {
-        // Another thread may have refreshed the entry while this one waited.
-        val current = configCache.get(key)
-        fresh(current).getOrElse(refresh(key, Option(current).flatMap(_.value)))
+    entries.use(CacheKey(dmUrl, authentication)) { entry =>
+      entry.synchronized {
+        fresh(entry.cached).getOrElse(refresh(entry, Option(entry.cached).flatMap(_.value)))
       }
     }
   }
@@ -85,26 +98,26 @@ object IngestV2ConfigurationProvider {
       }
     }
 
-  private def refresh(key: CacheKey, stale: Option[Loaded]): Try[Loaded] = {
+  private def refresh(entry: Entry, stale: Option[Loaded]): Try[Loaded] = {
     val attempts = if (stale.isDefined) 1 else InitialAttempts
-    val result = withRetries(attempts)(queryConfigurationApi(key.dmUrl, key.authentication))
+    val result = withRetries(attempts)(queryConfigurationApi(entry.client))
     (result, stale) match {
       case (Success((loaded, ttl)), _) =>
-        configCache.put(key, CachedEntry(Some(loaded), None, deadline(ttl)))
-        KDSU.logInfo(myName, s"Ingestion configuration for ${key.dmUrl}: ${loaded.config}")
+        entry.cached = CachedEntry(Some(loaded), None, deadline(ttl))
+        KDSU.logInfo(myName, s"Ingestion configuration: ${loaded.config}")
         Success(loaded)
       case (Failure(e), Some(previous)) =>
-        configCache.put(key, CachedEntry(Some(previous), None, deadline(StaleRetryInterval)))
+        entry.cached = CachedEntry(Some(previous), None, deadline(StaleRetryInterval))
         KDSU.logWarn(
           myName,
-          s"Could not refresh the ingestion configuration from ${key.dmUrl}, using the last one " +
+          s"Could not refresh the ingestion configuration, using the last one " +
             s"read: ${e.getClass.getSimpleName}: ${e.getMessage}")
         Success(previous)
       case (Failure(e), None) =>
-        configCache.put(key, CachedEntry(None, Some(e), deadline(FailureCacheTtl)))
+        entry.cached = CachedEntry(None, Some(e), deadline(FailureCacheTtl))
         KDSU.logWarn(
           myName,
-          s"Could not read the ingestion configuration from ${key.dmUrl}: " +
+          s"Could not read the ingestion configuration: " +
             s"${e.getClass.getSimpleName}: ${e.getMessage}")
         Failure(e)
     }
@@ -132,55 +145,44 @@ object IngestV2ConfigurationProvider {
     case _ => true
   }
 
-  private def queryConfigurationApi(
-      dmUrl: String,
-      authentication: KustoAuthentication): Try[(Loaded, Duration)] = Try {
-    // The SDK client owns an HTTP client it never releases, so one is kept per key and reused.
-    val configClient = configClients.computeIfAbsent(
-      CacheKey(dmUrl, authentication),
-      _ =>
-        new ConfigurationClient(
-          dmUrl,
-          IngestV2Authentication.createTokenCredential(authentication, dmUrl),
-          false, // skipSecurityChecks
-          new ClientDetails(IngestV2ClientProvider.ApplicationName, KDSU.clientName, ""),
-          null, // s2sTokenProvider
-          null // s2sFabricPrivateLinkAccessContext
-        ))
+  private def queryConfigurationApi(configClient: ConfigurationClient): Try[(Loaded, Duration)] =
+    Try {
+      IngestV2SdkLifecycle.initialize(configClient)
+      // Bridge the Kotlin suspend function to a CompletableFuture.
+      val future = kotlinx.coroutines.future.FutureKt.future(
+        kotlinx.coroutines.GlobalScope.INSTANCE,
+        kotlin.coroutines.EmptyCoroutineContext.INSTANCE,
+        kotlinx.coroutines.CoroutineStart.DEFAULT,
+        new kotlin.jvm.functions.Function2[
+          kotlinx.coroutines.CoroutineScope,
+          kotlin.coroutines.Continuation[_ >: ConfigurationResponse],
+          AnyRef] {
+          override def invoke(
+              scope: kotlinx.coroutines.CoroutineScope,
+              cont: kotlin.coroutines.Continuation[_ >: ConfigurationResponse]): AnyRef =
+            configClient.getConfigurationDetails(cont)
+        })
 
-    // Bridge the Kotlin suspend function to a CompletableFuture.
-    val future = kotlinx.coroutines.future.FutureKt.future(
-      kotlinx.coroutines.GlobalScope.INSTANCE,
-      kotlin.coroutines.EmptyCoroutineContext.INSTANCE,
-      kotlinx.coroutines.CoroutineStart.DEFAULT,
-      new kotlin.jvm.functions.Function2[
-        kotlinx.coroutines.CoroutineScope,
-        kotlin.coroutines.Continuation[_ >: ConfigurationResponse],
-        AnyRef] {
-        override def invoke(
-            scope: kotlinx.coroutines.CoroutineScope,
-            cont: kotlin.coroutines.Continuation[_ >: ConfigurationResponse]): AnyRef =
-          configClient.getConfigurationDetails(cont)
-      })
+      val response =
+        try future.get(RequestTimeoutSeconds, TimeUnit.SECONDS)
+        catch {
+          case e: TimeoutException =>
+            // Cancels the coroutine so the request does not keep running in the background.
+            future.cancel(true)
+            throw e
+          case e: java.util.concurrent.ExecutionException if e.getCause != null =>
+            throw e.getCause
+        } finally {
+          if (!future.isDone) future.cancel(true)
+        }
 
-    val response =
-      try future.get(RequestTimeoutSeconds, TimeUnit.SECONDS)
-      catch {
-        case e: TimeoutException =>
-          // Cancels the coroutine so the request does not keep running in the background.
-          future.cancel(true)
-          throw e
-        case e: java.util.concurrent.ExecutionException if e.getCause != null =>
-          throw e.getCause
-      }
-
-    val config = IngestionConfig
-      .fromConfigurationResponse(response)
-      .getOrElse(throw new IllegalStateException("The ingestion configuration is empty"))
-    val refresh = Option(response.getContainerSettings)
-      .flatMap(s => parseTimeSpan(s.getRefreshInterval))
-    (Loaded(response, config), cacheTtl(refresh))
-  }
+      val config = IngestionConfig
+        .fromConfigurationResponse(response)
+        .getOrElse(throw new IllegalStateException("The ingestion configuration is empty"))
+      val refresh = Option(response.getContainerSettings)
+        .flatMap(s => parseTimeSpan(s.getRefreshInterval))
+      (Loaded(response, config), cacheTtl(refresh))
+    }
 
   private[v2] def cacheTtl(refreshInterval: Option[Duration]): Duration =
     refreshInterval match {
@@ -204,7 +206,7 @@ object IngestV2ConfigurationProvider {
   }
 
   /** Clears the cache (tests). */
-  def clearCache(): Unit = configCache.clear()
+  def clearCache(): Unit = entries.clear()
 
   /** Puts a configuration in the cache (tests). */
   private[v2] def seed(
@@ -212,9 +214,11 @@ object IngestV2ConfigurationProvider {
       authentication: KustoAuthentication,
       response: ConfigurationResponse,
       config: IngestionConfig): Unit =
-    configCache.put(
-      CacheKey(dmUrl, authentication),
-      CachedEntry(Some(Loaded(response, config)), None, deadline(MaxCacheTtl)))
+    entries.use(CacheKey(dmUrl, authentication)) { entry =>
+      entry.synchronized {
+        entry.cached = CachedEntry(Some(Loaded(response, config)), None, deadline(MaxCacheTtl))
+      }
+    }
 }
 
 /**

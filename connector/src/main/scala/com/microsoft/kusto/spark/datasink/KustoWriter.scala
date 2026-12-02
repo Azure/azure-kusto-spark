@@ -135,7 +135,8 @@ object KustoWriter {
         writeOptions,
         crp,
         None,
-        tmpTableSuffix)
+        tmpTableSuffix,
+        runtimeFallback = true)
     } catch {
       case retryFailure: Throwable =>
         retryFailure.addSuppressed(fallback)
@@ -160,8 +161,9 @@ object KustoWriter {
       None
     } else {
       val dmUrl = v2.IngestV2WriterOrchestrator.dmUrl(tableCoordinates)
+      val v2Authentication = v2.IngestV2Authentication.prepare(authentication)
       val decision = Try {
-        v2.IngestV2ConfigurationProvider.getConfiguration(dmUrl, authentication) match {
+        v2.IngestV2ConfigurationProvider.getConfiguration(dmUrl, v2Authentication) match {
           case Failure(e) =>
             Left(s"the ingestion configuration could not be read: $e")
           case Success(config) if !config.isV2Preferred =>
@@ -169,11 +171,14 @@ object KustoWriter {
           case Success(config) =>
             v2.IngestV2WriterOrchestrator.plan(
               tableCoordinates,
-              authentication,
+              v2Authentication,
               writeOptions,
               config)
         }
-      }.recover { case NonFatal(e) => Left(s"unexpected error while planning: $e") }.get
+      }.recover {
+        case e: v2.IngestV2CacheTimeoutException => throw e
+        case NonFatal(e) => Left(s"unexpected error while planning: $e")
+      }.get
 
       decision match {
         case Right(plan) => Some(plan)
@@ -197,7 +202,8 @@ object KustoWriter {
       writeOptions: WriteOptions,
       crp: ClientRequestProperties,
       ingestV2Plan: Option[v2.IngestV2WriterOrchestrator.Plan],
-      tmpTableSuffix: String): Unit = {
+      tmpTableSuffix: String,
+      runtimeFallback: Boolean = false): Unit = {
     val batchIdIfExists = batchId.map(b => s"${b.toString}").getOrElse("")
     val kustoClient = KustoClientCache.getClient(
       tableCoordinates.clusterUrl,
@@ -231,6 +237,13 @@ object KustoWriter {
       schemaShowCommandResult.getData.asScala
         .map(c => objectMapper.readTree(c.get(0).toString))
         .toArray
+
+    v2.IngestV2WriterOrchestrator.validateCsvFallback(
+      writeOptions,
+      ingestV2Plan.map(_.format),
+      data.schema,
+      targetSchema,
+      runtimeFallback)
 
     KustoIngestionUtils.adjustSchema(
       writeOptions.writeMode,

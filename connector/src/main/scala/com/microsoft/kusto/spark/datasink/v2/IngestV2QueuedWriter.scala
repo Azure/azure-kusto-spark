@@ -245,6 +245,8 @@ object IngestV2QueuedWriter {
         throw new TimeoutException(
           s"Submitting blobs to ingest-v2 did not finish within $SubmitTimeoutMinutes minutes")
       case e: ExecutionException if e.getCause != null => throw e.getCause
+    } finally {
+      if (!future.isDone) future.cancel(true)
     }
   }
 

@@ -6,36 +6,40 @@ package com.microsoft.kusto.spark.datasink.v2
 import com.microsoft.kusto.spark.authentication.KustoAuthentication
 import com.microsoft.kusto.spark.utils.{KustoDataSourceUtils => KDSU}
 
-import java.util.concurrent.ConcurrentHashMap
+import scala.concurrent.duration.FiniteDuration
 
 /**
  * Per-JVM cache of IngestV2ClientProvider instances, keyed by DM URL and authentication (by
- * value, like KustoClientCache). Cached providers are shared by concurrent writes and tasks, so
- * callers must never close them.
+ * value, like KustoClientCache). A lease protects a provider for the full SDK call.
  */
 object IngestV2ClientCache {
   private val myName = this.getClass.getSimpleName
 
-  private final case class CacheKey(dmUrl: String, authentication: KustoAuthentication)
-
-  private val cache = new ConcurrentHashMap[CacheKey, IngestV2ClientProvider]()
-
-  def getClient(
+  private final case class CacheKey(
       dmUrl: String,
       authentication: KustoAuthentication,
-      connectorVersion: String): IngestV2ClientProvider =
-    cache.computeIfAbsent(
-      CacheKey(dmUrl, authentication),
-      _ => {
-        KDSU.logInfo(myName, s"Creating IngestV2ClientProvider for DM: $dmUrl")
-        new IngestV2ClientProvider(dmUrl, authentication, connectorVersion)
-      })
+      connectorVersion: String)
+
+  private val cache = new IngestV2BoundedCache[CacheKey, IngestV2ClientProvider](
+    128,
+    key => {
+      KDSU.logInfo(myName, s"Creating IngestV2ClientProvider for DM: ${key.dmUrl}")
+      new IngestV2ClientProvider(key.dmUrl, key.authentication, key.connectorVersion)
+    },
+    _.close())
+
+  def withClient[T](
+      dmUrl: String,
+      authentication: KustoAuthentication,
+      connectorVersion: String,
+      timeout: FiniteDuration)(
+      f: com.microsoft.azure.kusto.ingest.v2.client.QueuedIngestClient => T): T =
+    cache.use(CacheKey(dmUrl, authentication, connectorVersion), timeout)(p => f(p.queuedClient))
 
   /** Closes and removes all cached clients (tests). */
   def clearCache(): Unit = {
-    cache.values().forEach(_.close())
     cache.clear()
   }
 
-  def size(): Int = cache.size()
+  def size(): Int = cache.size
 }

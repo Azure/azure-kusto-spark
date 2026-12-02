@@ -10,17 +10,24 @@ import com.microsoft.azure.kusto.ingest.v2.models.{
   IngestionSettings,
   Status
 }
-import com.microsoft.kusto.spark.authentication.KustoAccessTokenAuthentication
+import com.microsoft.kusto.spark.authentication.{
+  KustoAccessTokenAuthentication,
+  KustoTokenProviderAuthentication
+}
 import com.microsoft.kusto.spark.common.{KustoCoordinates, KustoDebugOptions}
 import com.microsoft.kusto.spark.datasink._
 import com.microsoft.kusto.spark.utils.{KustoCustomDebugWriteOptions, KustoDataSourceUtils}
 import org.apache.hadoop.conf.Configuration
+import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
+import org.apache.spark.sql.types.{StringType, StructField, StructType}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.nio.charset.StandardCharsets
 import java.time.{Duration, Instant, OffsetDateTime, ZoneOffset}
 import java.util.Base64
+import java.util.concurrent.{Callable, CountDownLatch, TimeUnit}
+import scala.concurrent.duration._
 import scala.collection.JavaConverters._
 
 class IngestV2UnitTests extends AnyFlatSpec with Matchers {
@@ -67,6 +74,204 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
   private val mapping =
     """[{"columnName":"Id","columnType":"int","properties":{"Ordinal":"0"}},""" +
       """{"columnName":"Name","columnType":"string","properties":{"Ordinal":"1"}}]"""
+
+  private def copyBySerialization[T](value: T): T = {
+    val bytes = new java.io.ByteArrayOutputStream()
+    val output = new java.io.ObjectOutputStream(bytes)
+    try output.writeObject(value)
+    finally output.close()
+    val input = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes.toByteArray))
+    try input.readObject().asInstanceOf[T]
+    finally input.close()
+  }
+
+  "IngestV2Authentication.prepare" should "reuse callback registrations across task serialization without mixing registrations" in {
+    val callback = new IngestV2IdentityTestCallback
+    val original = KustoTokenProviderAuthentication(callback)
+    val prepared = IngestV2Authentication.prepare(original)
+    val restored = copyBySerialization(prepared)
+    prepared shouldBe restored
+    prepared.hashCode shouldBe restored.hashCode
+    IngestV2Authentication.prepare(original) shouldBe prepared
+    IngestV2Authentication.prepare(
+      KustoTokenProviderAuthentication(new IngestV2IdentityTestCallback)) should not be prepared
+    var creations = 0
+    val cache = new IngestV2BoundedCache[
+      com.microsoft.kusto.spark.authentication.KustoAuthentication,
+      Object](2, _ => { creations += 1; new Object }, _ => ())
+    cache.use(prepared)(identity) should be theSameInstanceAs cache.use(restored)(identity)
+    creations shouldBe 1
+  }
+
+  "IngestV2BoundedCache" should "evict idle entries, never close an active lease, and release failed calls" in {
+    val closed = scala.collection.mutable.Buffer.empty[String]
+    val cache =
+      new IngestV2BoundedCache[String, String](1, identity, value => { closed += value; () })
+    cache.use("active") { _ =>
+      an[IngestV2CacheTimeoutException] should be thrownBy
+        cache.use("other", 5.millis)(_ => ())
+      closed shouldBe empty
+    }
+    an[IllegalStateException] should be thrownBy cache.use("other") { _ =>
+      throw new IllegalStateException("test failure")
+    }
+    closed.toList shouldBe List("active")
+    cache.use("last")(_ => ())
+    cache.size shouldBe 1
+    closed.toList shouldBe List("active", "other")
+    cache.clear()
+    closed.toList shouldBe List("active", "other", "last")
+    IngestV2WriterOrchestrator.isCacheTimeout(
+      new org.apache.spark.SparkException(
+        "worker failed",
+        new IngestV2CacheTimeoutException)) shouldBe true
+    IngestV2WriterOrchestrator.isCacheTimeout(
+      new java.util.concurrent.TimeoutException("not a cache capacity failure")) shouldBe false
+  }
+
+  "IngestV2SdkLifecycle" should "close both real beta SDK HTTP transports" in {
+    val dm = "https://ingest-lifecycle-test.kusto.windows.net"
+    val configuration = new com.microsoft.azure.kusto.ingest.v2.ConfigurationClient(
+      dm,
+      IngestV2Authentication.createTokenCredential(auth, dm),
+      false,
+      new com.microsoft.azure.kusto.ingest.v2.common.models.ClientDetails("test", "test", ""),
+      null,
+      null)
+    val provider = new IngestV2ClientProvider(dm, auth, "test")
+    try {
+      val configHttp = IngestV2SdkLifecycle.initialize(configuration)
+      val queuedHttp = IngestV2SdkLifecycle.initialize(provider.queuedClient)
+      val configJob = kotlinx.coroutines.JobKt.getJob(configHttp.getCoroutineContext)
+      val queuedJob = kotlinx.coroutines.JobKt.getJob(queuedHttp.getCoroutineContext)
+      configJob.isActive shouldBe true
+      queuedJob.isActive shouldBe true
+      IngestV2SdkLifecycle.close(configuration)
+      provider.close()
+      configJob.isCompleted shouldBe true
+      queuedJob.isCompleted shouldBe true
+    } finally {
+      IngestV2SdkLifecycle.close(configuration)
+      provider.close()
+    }
+  }
+
+  "IngestV2QueuedWriter.awaitSubmit" should "cancel an unfinished SDK call before an interrupted lease is released" in {
+    val pending = new java.util.concurrent.CompletableFuture[String]() {
+      override def get(timeout: Long, unit: TimeUnit): String =
+        throw new InterruptedException("task canceled")
+    }
+    an[InterruptedException] should be thrownBy IngestV2QueuedWriter.awaitSubmit(pending, 1000)
+    pending.isCancelled shouldBe true
+  }
+
+  "Ingest-v2 Parquet fallback" should "reject positional CSV binding that differs from Parquet name binding" in {
+    val target = new com.fasterxml.jackson.databind.ObjectMapper()
+      .readTree("""[{"Name":"a"},{"Name":"b"}]""")
+      .elements()
+      .asScala
+      .toArray
+    val reversed = StructType(Array(StructField("b", StringType), StructField("a", StringType)))
+    val parquet = options(format = IngestionFormat.Parquet)
+    for (selected <- Seq(Some(IngestionFormat.CSV), None)) {
+      an[com.microsoft.kusto.spark.exceptions.SchemaMatchException] should be thrownBy
+        IngestV2WriterOrchestrator.validateCsvFallback(
+          parquet,
+          selected,
+          reversed,
+          target,
+          runtimeFallback = selected.isEmpty)
+    }
+    IngestV2WriterOrchestrator.validateCsvFallback(
+      parquet,
+      Some(IngestionFormat.CSV),
+      StructType(reversed.fields.reverse),
+      target)
+    IngestV2WriterOrchestrator.validateCsvFallback(
+      parquet,
+      Some(IngestionFormat.Parquet),
+      reversed,
+      target)
+    IngestV2WriterOrchestrator.validateCsvFallback(
+      parquet.copy(enableIngestV2 = false),
+      None,
+      reversed,
+      target)
+    IngestV2WriterOrchestrator.validateCsvFallback(parquet, None, reversed, target)
+    IngestV2WriterOrchestrator.validateCsvFallback(
+      parquet.copy(writeMode = WriteMode.KustoStreaming),
+      None,
+      reversed,
+      target)
+    IngestV2WriterOrchestrator.validateCsvFallback(
+      parquet.copy(adjustSchema = SchemaAdjustmentMode.GenerateDynamicCsvMapping),
+      None,
+      reversed,
+      target)
+  }
+
+  "Ingest-v2 finalization" should "bound the caller's wait without canceling or retrying a possible commit" in {
+    val started = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val finished = new CountDownLatch(1)
+    try {
+      val error = intercept[IngestV2WriterOrchestrator.FinalizationTimeoutException] {
+        IngestV2WriterOrchestrator.awaitFinalization(50.millis) {
+          started.countDown()
+          try release.await(5, TimeUnit.SECONDS)
+          finally finished.countDown()
+        }
+      }
+      started.await(5, TimeUnit.SECONDS) shouldBe true
+      error.getMessage should include("outcome is uncertain")
+      finished.getCount shouldBe 1L
+    } finally {
+      release.countDown()
+      finished.await(5, TimeUnit.SECONDS) shouldBe true
+    }
+    val failure = new java.util.concurrent.TimeoutException("polling finished with a timeout")
+    intercept[java.util.concurrent.TimeoutException] {
+      IngestV2WriterOrchestrator.awaitFinalization(5.seconds) { throw failure }
+    } should be theSameInstanceAs failure
+  }
+
+  "LazyStorageTokenProvider" should "construct providers only when needed and preserve initialized providers during serialization" in {
+    IngestV2DeferredStorageTestProvider.created.set(0)
+    val parameters = CaseInsensitiveMap(Map("token" -> "test-token"))
+    val provider = new LazyStorageTokenProvider(
+      classOf[IngestV2DeferredStorageTestProvider].getName,
+      parameters)
+    val restored = copyBySerialization(provider)
+    IngestV2DeferredStorageTestProvider.created.get shouldBe 0
+    restored.getToken shouldBe "test-token"
+    restored.getToken shouldBe "test-token"
+    IngestV2DeferredStorageTestProvider.created.get shouldBe 1
+    copyBySerialization(restored).getToken shouldBe "test-token"
+    IngestV2DeferredStorageTestProvider.created.get shouldBe 1
+  }
+
+  it should "not load an unused provider for streaming or storage-only CSV but reject a broken OneLake CSV provider before submission" in {
+    val missing = new LazyStorageTokenProvider("missing.StorageTokenProvider", Map.empty)
+    val base = Map(
+      KustoSinkOptions.KUSTO_CLUSTER -> "https://c.kusto.windows.net",
+      KustoSinkOptions.KUSTO_DATABASE -> "db",
+      KustoSinkOptions.KUSTO_TABLE -> "t",
+      KustoSinkOptions.KUSTO_ACCESS_TOKEN -> "token",
+      KustoSinkOptions.KUSTO_WRITE_MODE -> WriteMode.KustoStreaming.toString,
+      KustoDebugOptions.KUSTO_ENABLE_INGEST_V2 -> "true",
+      KustoSinkOptions.KUSTO_STORAGE_TOKEN_PROVIDER_CLASSPATH -> "missing.StorageTokenProvider")
+    KustoDataSourceUtils.parseSinkParameters(base).writeOptions.storageTokenProvider shouldBe None
+    IngestV2WriterOrchestrator
+      .plan(coordinates, auth, options(tokenProvider = Some(missing)), config())
+      .isRight shouldBe true
+    IngestV2WriterOrchestrator
+      .plan(
+        coordinates,
+        auth,
+        options(tokenProvider = Some(missing)),
+        config(uploadMethod = Some("Lake"), lakes = Seq(workspaceLake)))
+      .isLeft shouldBe true
+  }
 
   "enableIngestV2" should "be off unless the option is set" in {
     val base = Map(
@@ -688,4 +893,18 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
   private class TestTokenProvider extends StorageTokenProvider {
     override def getToken: String = "token"
   }
+}
+
+private[v2] class IngestV2IdentityTestCallback extends Callable[String] with Serializable {
+  override def call(): String = "test-token"
+}
+
+private[v2] object IngestV2DeferredStorageTestProvider {
+  val created = new java.util.concurrent.atomic.AtomicInteger()
+}
+
+private[v2] class IngestV2DeferredStorageTestProvider(parameters: CaseInsensitiveMap[String])
+    extends StorageTokenProvider {
+  IngestV2DeferredStorageTestProvider.created.incrementAndGet()
+  override def getToken: String = parameters("token")
 }
