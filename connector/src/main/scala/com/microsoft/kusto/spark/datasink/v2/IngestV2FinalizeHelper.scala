@@ -4,7 +4,7 @@
 package com.microsoft.kusto.spark.datasink.v2
 
 import com.microsoft.azure.kusto.data.ClientRequestProperties
-import com.microsoft.azure.kusto.ingest.v2.client.{IngestionOperation, QueuedIngestClient}
+import com.microsoft.azure.kusto.ingest.v2.client.QueuedIngestClient
 import com.microsoft.kusto.spark.common.KustoCoordinates
 import com.microsoft.kusto.spark.datasink.WriteOptions
 import com.microsoft.kusto.spark.utils.{ExtendedKustoClient, KustoDataSourceUtils => KDSU}
@@ -49,7 +49,7 @@ object IngestV2FinalizeHelper {
    *   Time when the sink started
    */
   def finalizeTransactionalIngestion(
-      operations: List[IngestionOperation],
+      operations: List[IngestV2SubmittedOperation],
       queuedClient: QueuedIngestClient,
       kustoClient: ExtendedKustoClient,
       coordinates: KustoCoordinates,
@@ -70,16 +70,10 @@ object IngestV2FinalizeHelper {
     val allSucceeded = IngestV2StatusTracker.waitForCompletion(operations, queuedClient, timeout)
 
     if (!allSucceeded) {
-      // Cleanup temp table and throw
-      try {
-        kustoClient.cleanupIngestionByProducts(database, tmpTableName, crp)
-      } catch {
-        case e: Exception =>
-          KDSU.logWarn(myName, s"Failed to cleanup temp table after failure: ${e.getMessage}")
-      }
+      // The orchestrator cleans up connector-owned staging tables on failure.
       throw new RuntimeException(
         s"Transactional ingestion failed: some operations did not complete successfully. " +
-          s"Temp table '$tmpTableName' has been cleaned up.")
+          s"Staging table: '$tmpTableName'.")
     }
 
     // Step 2: Move extents from temp table to destination table

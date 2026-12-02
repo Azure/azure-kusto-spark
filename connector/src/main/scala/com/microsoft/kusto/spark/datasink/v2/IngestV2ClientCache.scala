@@ -17,7 +17,12 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object IngestV2ClientCache {
   private val myName = this.getClass.getSimpleName
-  private val cache = new ConcurrentHashMap[String, IngestV2ClientProvider]()
+  private case class CacheKey(
+      dmUrl: String,
+      authenticationType: Class[_],
+      credentials: List[Any],
+      connectorVersion: String)
+  private val cache = new ConcurrentHashMap[CacheKey, IngestV2ClientProvider]()
 
   /**
    * Get a cached IngestV2ClientProvider or create a new one if not present. Thread-safe for
@@ -37,8 +42,13 @@ object IngestV2ClientCache {
       authentication: KustoAuthentication,
       connectorVersion: String): IngestV2ClientProvider = {
 
-    // Cache key based on DM URL and authentication identity
-    val key = s"$dmUrl-${authentication.hashCode()}"
+    // Case-class fields include secrets omitted by legacy authentication equality.
+    // Callback fields retain the callback's own equality semantics.
+    val credentials = authentication match {
+      case fields: Product => fields.productIterator.toList
+      case other => List(other)
+    }
+    val key = CacheKey(dmUrl, authentication.getClass, credentials, connectorVersion)
 
     cache.computeIfAbsent(
       key,

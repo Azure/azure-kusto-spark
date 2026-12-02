@@ -80,26 +80,6 @@ object KustoWriter {
       writeOptions: WriteOptions,
       crp: ClientRequestProperties): Unit = {
 
-    // Route to kusto-ingest-v2 SDK path when enabled via configuration
-    if (writeOptions.useIngestV2) {
-      val table = tableCoordinates.table.get
-      val batchIdIfExists = batchId.map(b => s"${b.toString}").getOrElse("")
-      val tmpTableName: String = KDSU.generateTempTableName(
-        data.sparkSession.sparkContext.appName,
-        table,
-        writeOptions.requestId,
-        batchIdIfExists,
-        writeOptions.userTempTableName)
-      v2.IngestV2WriterOrchestrator.write(
-        data,
-        tableCoordinates,
-        authentication,
-        writeOptions,
-        tmpTableName,
-        crp)
-      return
-    }
-
     val batchIdIfExists = batchId.map(b => s"${b.toString}").getOrElse("")
     val kustoClient = KustoClientCache.getClient(
       tableCoordinates.clusterUrl,
@@ -156,6 +136,9 @@ object KustoWriter {
     if (!shouldIngest) {
       KDSU.logInfo(className, s"$IngestSkippedTrace '$table'")
     } else {
+      if (writeOptions.useIngestV2) {
+        v2.IngestV2WriterOrchestrator.validate(rebuiltOptions)
+      }
       if (writeOptions.userTempTableName.isDefined) {
         if (kustoClient
             .executeEngine(
@@ -196,6 +179,27 @@ object KustoWriter {
         KDSU.logWarn(
           className,
           "It's not recommended to set flushImmediately to true on production")
+      }
+      if (writeOptions.useIngestV2) {
+        def ingestV2(): Unit = v2.IngestV2WriterOrchestrator.write(
+          data,
+          tableCoordinates,
+          authentication,
+          rebuiltOptions,
+          tmpTableName,
+          crp,
+          getCreationTime(stagingTableIngestionProperties))
+        if (writeOptions.isAsync) {
+          scala.concurrent.Future(ingestV2()).onComplete {
+            case Failure(exception) =>
+              KDSU.logError(className, s"Asynchronous ingest-v2 write failed: $exception")
+            case Success(_) =>
+          }
+          KDSU.logInfo(className, s"asynchronous write to Kusto table '$table' in progress")
+        } else {
+          ingestV2()
+        }
+        return
       }
       val rdd = data.queryExecution.toRdd
       val partitionsResults = rdd.sparkContext.collectionAccumulator[PartitionResult]

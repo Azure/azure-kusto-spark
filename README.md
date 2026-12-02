@@ -30,6 +30,26 @@ From versions 5.2.0 and up, the connector is packaged as an uber jar to avoid co
 
 ## Usage
 
+### Opt-in ingest-v2 writes
+
+Set `useIngestV2=true` to use the ingest-v2 SDK with transactional, queued, or
+managed-streaming writes. The existing table creation, schema adjustment, staging
+mapping, and asynchronous-write options still apply. Only transactional writes
+collect and await operation status; every submitted blob must succeed before
+extents are moved.
+CSV and Parquet requests contain at most 20 blobs, or the service-advertised
+maximum when lower. Reading that limit is bounded by the write timeout and a
+30-second configuration timeout.
+
+CSV writes preserve inline connector-generated mappings, mapping references,
+tags, creation time, and batching options. Unsupported inline mapping shapes,
+conflicting mappings, or CSV mappings with Parquet are rejected before ingestion.
+Parquet writes use a fresh, non-overwriting staging directory per attempt and
+per-write storage credentials. Failed workers do not drop user-provided staging
+tables; early planning or client-initialization failures also clean up only
+connector-owned staging. Asynchronous worker/finalization failures are logged, not returned to the
+already-returned caller.
+
 ### Linking 
 
 Starting version 2.3.0, we introduce new artifact Ids: `kusto-spark_3.x_2.12` targeting Spark 3.x and Scala 2.12 

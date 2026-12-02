@@ -3,19 +3,17 @@
 
 package com.microsoft.kusto.spark.datasink.v2
 
-import com.microsoft.azure.kusto.ingest.v2.client.{
-  IngestionOperation,
-  ManagedStreamingIngestClient
-}
-import com.microsoft.azure.kusto.ingest.v2.common.models.IngestRequestPropertiesBuilder
-import com.microsoft.azure.kusto.ingest.v2.common.models.mapping.IngestionMapping
-import com.microsoft.azure.kusto.ingest.v2.common.models.mapping.IngestionMapping.IngestionMappingType
+import com.microsoft.azure.kusto.ingest.v2.client.ManagedStreamingIngestClient
 import com.microsoft.azure.kusto.ingest.v2.models.{Format, IngestRequestProperties}
 import com.microsoft.azure.kusto.ingest.v2.source.StreamSource
-import com.microsoft.kusto.spark.datasink.{CountingWriter, RowCSVWriterUtils, WriteOptions}
+import com.microsoft.kusto.spark.datasink.{
+  CountingWriter,
+  IngestionFormat,
+  RowCSVWriterUtils,
+  WriteOptions
+}
 import com.microsoft.kusto.spark.utils.{
   ByteArrayOutputStreamWithOffset,
-  KustoConstants => KCONST,
   KustoDataSourceUtils => KDSU
 }
 import org.apache.spark.TaskContext
@@ -23,8 +21,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.types.StructType
 
 import java.io.{BufferedWriter, ByteArrayInputStream, OutputStreamWriter}
-import java.util.{TimeZone, UUID}
-import scala.collection.mutable.ListBuffer
+import java.util.TimeZone
 
 /**
  * Self-contained streaming writer using the kusto-ingest-v2 SDK. Uses
@@ -41,9 +38,6 @@ object IngestV2StreamingWriter {
   /**
    * Ingest rows from a single partition using the kusto-ingest-v2 SDK managed streaming path.
    * Rows are serialized to CSV in memory chunks and sent via the ManagedStreamingIngestClient.
-   *
-   * @return
-   *   The list of IngestionOperations for status tracking
    */
   def ingestPartition(
       rows: Iterator[InternalRow],
@@ -52,12 +46,13 @@ object IngestV2StreamingWriter {
       table: String,
       managedStreamingClient: ManagedStreamingIngestClient,
       writeOptions: WriteOptions,
-      batchIdForTracing: String): List[IngestionOperation] = {
+      batchIdForTracing: String): Unit = {
 
+    buildIngestRequestProperties(writeOptions)
     val partitionId = TaskContext.getPartitionId().toString
     val timeZone = TimeZone.getTimeZone(writeOptions.timeZone).toZoneId
     val maxStreamingSize = writeOptions.streamIngestUncompressedMaxSize
-    val operations = ListBuffer[IngestionOperation]()
+    var submittedChunks = 0
 
     KDSU.logInfo(myName, s"Starting partition $partitionId for $database.$table (streaming)")
 
@@ -78,8 +73,8 @@ object IngestV2StreamingWriter {
 
         KDSU.logDebug(myName, s"Partition $partitionId: streaming $size bytes")
 
-        val op = streamData(managedStreamingClient, database, table, data, size, writeOptions)
-        operations += op
+        streamData(managedStreamingClient, database, table, data, size, writeOptions)
+        submittedChunks += 1
 
         // Reset for next chunk
         byteArrayOutputStream = new ByteArrayOutputStreamWithOffset()
@@ -98,15 +93,13 @@ object IngestV2StreamingWriter {
 
       KDSU.logDebug(myName, s"Partition $partitionId: streaming final $size bytes")
 
-      val op = streamData(managedStreamingClient, database, table, data, size, writeOptions)
-      operations += op
+      streamData(managedStreamingClient, database, table, data, size, writeOptions)
+      submittedChunks += 1
     }
 
     KDSU.logInfo(
       myName,
-      s"Partition $partitionId: completed streaming with ${operations.size} chunks")
-
-    operations.toList
+      s"Partition $partitionId: completed streaming with $submittedChunks chunks")
   }
 
   private def streamData(
@@ -115,35 +108,23 @@ object IngestV2StreamingWriter {
       table: String,
       data: Array[Byte],
       size: Int,
-      writeOptions: WriteOptions): IngestionOperation = {
+      writeOptions: WriteOptions): Unit = {
 
     val inputStream = new ByteArrayInputStream(data, 0, size)
     val source = new StreamSource(inputStream, Format.csv)
 
     val props = buildIngestRequestProperties(writeOptions)
 
-    val response = client
+    client
       .ingestAsyncJava(database, table, source, props)
       .join()
-
-    val operationId = response.getIngestResponse.getIngestionOperationId
-    new IngestionOperation(operationId, database, table, response.getIngestionType)
   }
 
   private def buildIngestRequestProperties(
       writeOptions: WriteOptions): IngestRequestProperties = {
-    val builder = IngestRequestPropertiesBuilder.create()
-    builder.withEnableTracking(true)
-
-    writeOptions.maybeSparkIngestionProperties.foreach { sparkProps =>
-      if (sparkProps.flushImmediately) {
-        builder.withSkipBatching(true)
-      }
-      Option(sparkProps.csvMappingNameReference).filter(_.nonEmpty).foreach { ref =>
-        builder.withIngestionMapping(new IngestionMapping(ref, IngestionMappingType.CSV))
-      }
-    }
-
-    builder.build()
+    IngestV2RequestProperties.build(
+      writeOptions.maybeSparkIngestionProperties,
+      IngestionFormat.CSV,
+      enableTracking = false)
   }
 }

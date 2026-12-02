@@ -3,25 +3,21 @@
 
 package com.microsoft.kusto.spark.datasink.v2
 
-import com.microsoft.azure.kusto.ingest.v2.client.{IngestionOperation, QueuedIngestClient}
-import com.microsoft.azure.kusto.ingest.v2.common.models.{
-  ExtendedIngestResponse,
-  IngestRequestPropertiesBuilder
-}
-import com.microsoft.azure.kusto.ingest.v2.common.models.mapping.IngestionMapping
-import com.microsoft.azure.kusto.ingest.v2.common.models.mapping.IngestionMapping.IngestionMappingType
+import com.microsoft.azure.kusto.ingest.v2.client.{MultiIngestClient, QueuedIngestClient}
+import com.microsoft.azure.kusto.ingest.v2.common.models.ExtendedIngestResponse
 import com.microsoft.azure.kusto.ingest.v2.models.{Format, IngestRequestProperties}
 import com.microsoft.azure.kusto.ingest.v2.source.{BlobSource, CompressionType}
 import com.microsoft.azure.storage.blob.{BlobRequestOptions, CloudBlockBlob}
 import com.microsoft.kusto.spark.authentication.KustoAuthentication
 import com.microsoft.kusto.spark.datasink.{
   CountingWriter,
+  IngestionFormat,
   IngestionStorageParameters,
   RowCSVWriterUtils,
-  WriteOptions
+  WriteOptions,
+  WriteMode
 }
 import com.microsoft.kusto.spark.utils.{
-  ContainerAndSas,
   KustoClientCache,
   KustoConstants => KCONST,
   KustoDataSourceUtils => KDSU,
@@ -35,7 +31,7 @@ import java.io.{BufferedWriter, OutputStreamWriter}
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.time.format.DateTimeFormatter
-import java.time.{Instant, ZoneId}
+import java.time.{Duration, Instant, ZoneId}
 import java.util.zip.GZIPOutputStream
 import java.util.{TimeZone, UUID}
 import scala.collection.mutable.ListBuffer
@@ -46,13 +42,10 @@ import scala.jdk.CollectionConverters._
  *   - CSV serialization of Spark rows (via shared RowCSVWriterUtils)
  *   - GZip-compressed blob upload (duplicate of v1's createBlobWriter logic)
  *   - Multi-blob batch ingestion via kusto-ingest-v2 SDK QueuedIngestClient
- *
- * This class has NO dependency on ExtendedKustoClient or KustoClientCache.
  */
 object IngestV2QueuedWriter {
   private val myName = this.getClass.getSimpleName
   private val GzipBufferSize: Int = 1000 * KCONST.DefaultBufferSize
-  private val MaxBlobsPerBatch: Int = 70
   private val formatter: DateTimeFormatter =
     DateTimeFormatter.ofPattern("HH-mm-ss-SSSSSS").withZone(ZoneId.systemDefault)
 
@@ -61,7 +54,7 @@ object IngestV2QueuedWriter {
    * rows to CSV, uploads to blob, batches blobs, then calls kusto-ingest-v2 SDK for ingestion.
    *
    * @return
-   *   The list of IngestionOperations for status tracking
+   *   Serializable operation records, retained only for transactional status tracking
    */
   def ingestPartition(
       rows: Iterator[InternalRow],
@@ -75,8 +68,9 @@ object IngestV2QueuedWriter {
       clusterAlias: String,
       maybeIngestionBlobStorage: Option[Array[IngestionStorageParameters]],
       writeOptions: WriteOptions,
-      batchIdForTracing: String): List[IngestionOperation] = {
+      batchIdForTracing: String): List[IngestV2SubmittedOperation] = {
 
+    buildIngestRequestProperties(writeOptions)
     val partitionId = TaskContext.getPartitionId()
     val partitionIdStr = partitionId.toString
     val timeZone = TimeZone.getTimeZone(writeOptions.timeZone).toZoneId
@@ -86,7 +80,7 @@ object IngestV2QueuedWriter {
     KDSU.logInfo(myName, s"Starting partition $partitionIdStr for $database.$table")
 
     val completedBlobs = ListBuffer[BlobSourceWithInfo]()
-    val operations = ListBuffer[IngestionOperation]()
+    val operations = ListBuffer[IngestV2SubmittedOperation]()
 
     var blobNumber = 0
     var curBlobUUID = UUID.randomUUID().toString
@@ -112,10 +106,13 @@ object IngestV2QueuedWriter {
           myName,
           s"Partition $partitionIdStr: sealed blob $blobNumber (size: ${blobWriter.csvWriter.getCounter} bytes)")
 
-        // If we've accumulated MaxBlobsPerBatch, flush the batch
-        if (completedBlobs.size >= MaxBlobsPerBatch) {
-          val op = ingestBatch(queuedClient, database, table, completedBlobs.toList, writeOptions)
-          operations += op
+        if (completedBlobs.size >= IngestV2Batching.MaxBlobsPerBatch) {
+          operations ++= ingestBatch(
+            queuedClient,
+            database,
+            table,
+            completedBlobs.toList,
+            writeOptions)
           completedBlobs.clear()
         }
 
@@ -142,56 +139,61 @@ object IngestV2QueuedWriter {
 
     // Ingest remaining blobs
     if (completedBlobs.nonEmpty) {
-      val op = ingestBatch(queuedClient, database, table, completedBlobs.toList, writeOptions)
-      operations += op
+      operations ++= ingestBatch(
+        queuedClient,
+        database,
+        table,
+        completedBlobs.toList,
+        writeOptions)
     }
 
-    KDSU.logInfo(
-      myName,
-      s"Partition $partitionIdStr: completed with ${blobNumber + 1} blobs in ${operations.size} batches")
+    KDSU.logInfo(myName, s"Partition $partitionIdStr: completed with ${blobNumber + 1} blobs")
 
     operations.toList
   }
 
-  private def ingestBatch(
-      queuedClient: QueuedIngestClient,
+  private[v2] def ingestBatch(
+      queuedClient: MultiIngestClient,
       database: String,
       table: String,
       blobs: List[BlobSourceWithInfo],
-      writeOptions: WriteOptions): IngestionOperation = {
+      writeOptions: WriteOptions): List[IngestV2SubmittedOperation] = {
 
-    val blobSources: java.util.List[BlobSource] = blobs.map { b =>
+    val blobSources = blobs.map { b =>
       new BlobSource(b.blobUrl, Format.csv, UUID.randomUUID(), CompressionType.GZIP)
-    }.asJava
-
-    val props = buildIngestRequestProperties(writeOptions)
-
-    KDSU.logInfo(myName, s"Ingesting batch of ${blobSources.size()} blobs to $database.$table")
-
-    val response: ExtendedIngestResponse = queuedClient
-      .ingestAsyncJava(database, table, blobSources, props)
-      .join()
-
-    val operationId = response.getIngestResponse.getIngestionOperationId
-    KDSU.logDebug(myName, s"Batch ingestion operationId: $operationId")
-    new IngestionOperation(operationId, database, table, response.getIngestionType)
-  }
-
-  private def buildIngestRequestProperties(
-      writeOptions: WriteOptions): IngestRequestProperties = {
-    val builder = IngestRequestPropertiesBuilder.create()
-    builder.withEnableTracking(true)
-
-    writeOptions.maybeSparkIngestionProperties.foreach { sparkProps =>
-      if (sparkProps.flushImmediately) {
-        builder.withSkipBatching(true)
-      }
-      Option(sparkProps.csvMappingNameReference).filter(_.nonEmpty).foreach { ref =>
-        builder.withIngestionMapping(new IngestionMapping(ref, IngestionMappingType.CSV))
-      }
     }
 
-    builder.build()
+    val props = buildIngestRequestProperties(writeOptions)
+    val operations = ListBuffer[IngestV2SubmittedOperation]()
+    IngestV2Batching
+      .batches(blobSources, queuedClient, Duration.ofMillis(writeOptions.timeout.toMillis))
+      .foreach { batch =>
+        KDSU.logInfo(myName, s"Ingesting batch of ${batch.size} blobs to $database.$table")
+
+        val response: ExtendedIngestResponse = queuedClient
+          .ingestAsyncJava(database, table, batch.asJava, props)
+          .join()
+
+        val operationId = response.getIngestResponse.getIngestionOperationId
+        KDSU.logDebug(myName, s"Batch ingestion operationId: $operationId")
+        if (writeOptions.writeMode == WriteMode.Transactional) {
+          operations += IngestV2SubmittedOperation(
+            operationId,
+            database,
+            table,
+            response.getIngestionType.name(),
+            batch.size)
+        }
+      }
+    operations.toList
+  }
+
+  private[v2] def buildIngestRequestProperties(
+      writeOptions: WriteOptions): IngestRequestProperties = {
+    IngestV2RequestProperties.build(
+      writeOptions.maybeSparkIngestionProperties,
+      IngestionFormat.CSV,
+      writeOptions.writeMode == WriteMode.Transactional)
   }
 
   private def createBlobWriter(

@@ -3,20 +3,21 @@
 
 package com.microsoft.kusto.spark.datasink.v2
 
-import com.microsoft.azure.kusto.ingest.v2.client.{IngestionOperation, QueuedIngestClient}
-import com.microsoft.azure.kusto.ingest.v2.common.models.IngestRequestPropertiesBuilder
-import com.microsoft.azure.kusto.ingest.v2.models.Format
+import com.microsoft.azure.kusto.ingest.v2.client.{MultiIngestClient, QueuedIngestClient}
+import com.microsoft.azure.kusto.ingest.v2.models.{Format, IngestRequestProperties}
 import com.microsoft.azure.kusto.ingest.v2.source.{BlobSource, CompressionType}
 import com.microsoft.kusto.spark.authentication.KustoAuthentication
-import com.microsoft.kusto.spark.datasink.{IngestionStorageParameters, WriteOptions}
-import com.microsoft.kusto.spark.utils.{
-  ContainerAndSas,
-  KustoClientCache,
-  KustoDataSourceUtils => KDSU
+import com.microsoft.kusto.spark.datasink.{
+  IngestionFormat,
+  IngestionStorageParameters,
+  WriteMode,
+  WriteOptions
 }
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import com.microsoft.kusto.spark.utils.{KustoClientCache, KustoDataSourceUtils => KDSU}
+import org.apache.spark.sql.DataFrame
 
 import java.net.URI
+import java.time.Duration
 import java.util.UUID
 import scala.jdk.CollectionConverters._
 
@@ -32,7 +33,14 @@ import scala.jdk.CollectionConverters._
  */
 object IngestV2ParquetWriter {
   private val myName = this.getClass.getSimpleName
-  private val MaxBlobsPerBatch: Int = 70
+
+  private[v2] def outputDirectory(requestId: String, batchId: String): String =
+    s"spark-ingest-v2/$requestId-$batchId-${UUID.randomUUID()}"
+
+  private[v2] def blobUrl(basePath: String, fileName: String, sas: String): String = {
+    val token = sas.stripPrefix("?")
+    s"$basePath/$fileName${if (token.isEmpty) "" else s"?$token"}"
+  }
 
   /**
    * Write a DataFrame as Parquet to blob storage, then ingest via kusto-ingest-v2.
@@ -60,7 +68,7 @@ object IngestV2ParquetWriter {
    * @param batchIdForTracing
    *   Batch identifier for tracing
    * @return
-   *   List of IngestionOperations for status tracking
+   *   Serializable operation records, retained only for transactional status tracking
    */
   def ingestDataFrame(
       data: DataFrame,
@@ -73,8 +81,12 @@ object IngestV2ParquetWriter {
       clusterAlias: String,
       maybeIngestionBlobStorage: Option[Array[IngestionStorageParameters]],
       writeOptions: WriteOptions,
-      batchIdForTracing: String): List[IngestionOperation] = {
+      batchIdForTracing: String): List[IngestV2SubmittedOperation] = {
 
+    val props = IngestV2RequestProperties.build(
+      writeOptions.maybeSparkIngestionProperties,
+      IngestionFormat.Parquet,
+      writeOptions.writeMode == WriteMode.Transactional)
     val sparkSession = data.sparkSession
     val requestId = writeOptions.requestId
 
@@ -88,16 +100,12 @@ object IngestV2ParquetWriter {
     val endpointSuffix = containerUri.getHost.substring(containerUri.getHost.indexOf(".") + 1)
 
     // Generate unique output directory for this write operation
-    val outputDir = s"spark-ingest-v2/$requestId-$batchIdForTracing"
+    val outputDir = outputDirectory(requestId, batchIdForTracing)
     val blobBasePath = s"${containerAndSas.containerUrl}/$outputDir"
 
     // Configure Hadoop FS with SAS token for this container
-    configureHadoopFs(
-      sparkSession,
-      storageAccount,
-      containerName,
-      containerAndSas.sas,
-      endpointSuffix)
+    val hadoopOptions =
+      hadoopFsOptions(storageAccount, containerName, containerAndSas.sas, endpointSuffix)
 
     // Build the wasbs:// path for Spark to write to
     val wasbs = s"wasbs://$containerName@$storageAccount.$endpointSuffix/$outputDir"
@@ -106,19 +114,24 @@ object IngestV2ParquetWriter {
 
     // Use Spark's native Parquet writer — fully vectorized, columnar, compressed
     data.write
-      .mode("overwrite")
+      .mode("errorifexists")
+      .options(hadoopOptions)
       .option("compression", "snappy")
       .parquet(wasbs)
 
     // List the generated Parquet files
-    val hadoopConf = sparkSession.sparkContext.hadoopConfiguration
-    val fs = org.apache.hadoop.fs.FileSystem.get(new URI(wasbs), hadoopConf)
+    val hadoopConf =
+      new org.apache.hadoop.conf.Configuration(sparkSession.sparkContext.hadoopConfiguration)
+    hadoopOptions.foreach { case (key, value) => hadoopConf.set(key, value) }
+    val fs = org.apache.hadoop.fs.FileSystem.newInstance(new URI(wasbs), hadoopConf)
     val outputPath = new org.apache.hadoop.fs.Path(wasbs)
-    val parquetFiles = fs
-      .listStatus(outputPath)
+    val files =
+      try fs.listStatus(outputPath)
+      finally fs.close()
+    val parquetFiles = files
       .filter(f =>
         f.getPath.getName.endsWith(".parquet") || f.getPath.getName.endsWith(".snappy.parquet"))
-      .map(f => s"$blobBasePath/${f.getPath.getName}?${containerAndSas.sas}")
+      .map(f => blobUrl(blobBasePath, f.getPath.getName, containerAndSas.sas))
 
     KDSU.logInfo(myName, s"Wrote ${parquetFiles.length} Parquet files (requestId: $requestId)")
 
@@ -127,46 +140,48 @@ object IngestV2ParquetWriter {
       return List.empty
     }
 
-    // Build ingestion properties (no mapping needed for Parquet — schema embedded)
-    val propsBuilder = IngestRequestPropertiesBuilder
-      .create()
-      .withEnableTracking(true)
+    ingestFiles(parquetFiles.toSeq, database, table, queuedClient, writeOptions, props)
+  }
 
-    writeOptions.maybeSparkIngestionProperties.foreach { sparkProps =>
-      if (sparkProps.ingestByTags != null && !sparkProps.ingestByTags.isEmpty) {
-        propsBuilder.withIngestByTags(sparkProps.ingestByTags)
-      }
-    }
-
-    val props = propsBuilder.build()
-
-    // Submit Parquet files for ingestion in batches of 70
-    val operations = scala.collection.mutable.ListBuffer[IngestionOperation]()
+  private[v2] def ingestFiles(
+      parquetFiles: Seq[String],
+      database: String,
+      table: String,
+      queuedClient: MultiIngestClient,
+      writeOptions: WriteOptions,
+      props: IngestRequestProperties): List[IngestV2SubmittedOperation] = {
+    val transactional = writeOptions.writeMode == WriteMode.Transactional
+    val operations = scala.collection.mutable.ListBuffer[IngestV2SubmittedOperation]()
+    var submittedBatches = 0
     val blobSources = parquetFiles.map { blobUrl =>
       new BlobSource(blobUrl, Format.parquet, UUID.randomUUID(), CompressionType.NONE)
     }
 
-    blobSources.grouped(MaxBlobsPerBatch).foreach { batch =>
-      KDSU.logInfo(
-        myName,
-        s"Submitting batch of ${batch.length} Parquet files for ingestion to $database.$table")
+    IngestV2Batching
+      .batches(blobSources, queuedClient, Duration.ofMillis(writeOptions.timeout.toMillis))
+      .foreach { batch =>
+        KDSU.logInfo(
+          myName,
+          s"Submitting batch of ${batch.size} Parquet files for ingestion to $database.$table")
 
-      val response = queuedClient
-        .ingestAsyncJava(database, table, batch.toList.asJava, props)
-        .join()
+        val response = queuedClient
+          .ingestAsyncJava(database, table, batch.toList.asJava, props)
+          .join()
 
-      val ingestResponse = response.getIngestResponse
-      val operation = new IngestionOperation(
-        ingestResponse.getIngestionOperationId,
-        database,
-        table,
-        response.getIngestionType)
-      operations += operation
-    }
+        val ingestResponse = response.getIngestResponse
+        submittedBatches += 1
+        val operation = IngestV2SubmittedOperation(
+          ingestResponse.getIngestionOperationId,
+          database,
+          table,
+          response.getIngestionType.name(),
+          batch.size)
+        if (transactional) operations += operation
+      }
 
     KDSU.logInfo(
       myName,
-      s"Submitted ${operations.size} ingestion operations for ${parquetFiles.length} Parquet files (requestId: $requestId)")
+      s"Submitted $submittedBatches ingestion operations for ${parquetFiles.length} Parquet files (requestId: ${writeOptions.requestId})")
 
     operations.toList
   }
@@ -175,21 +190,13 @@ object IngestV2ParquetWriter {
    * Configure Hadoop filesystem with SAS token for blob access. Uses WASBS protocol with
    * SAS-based authentication.
    */
-  private def configureHadoopFs(
-      sparkSession: SparkSession,
+  private[v2] def hadoopFsOptions(
       storageAccount: String,
       containerName: String,
       sasToken: String,
-      endpointSuffix: String): Unit = {
-
-    val hadoopConf = sparkSession.sparkContext.hadoopConfiguration
-
-    // Set the filesystem implementation for wasbs://
-    hadoopConf.set("fs.azure", "org.apache.hadoop.fs.azure.NativeAzureFileSystem")
-    hadoopConf.set("fs.wasbs.impl", "org.apache.hadoop.fs.azure.NativeAzureFileSystem$Secure")
-
-    // Set SAS token for this specific container
-    val sasKey = s"fs.azure.sas.$containerName.$storageAccount.$endpointSuffix"
-    hadoopConf.set(sasKey, sasToken)
-  }
+      endpointSuffix: String): Map[String, String] =
+    Map(
+      "fs.wasbs.impl" -> "org.apache.hadoop.fs.azure.NativeAzureFileSystem$Secure",
+      "fs.wasbs.impl.disable.cache" -> "true",
+      s"fs.azure.sas.$containerName.$storageAccount.$endpointSuffix" -> sasToken.stripPrefix("?"))
 }

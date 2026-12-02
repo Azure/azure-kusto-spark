@@ -8,6 +8,7 @@ import com.microsoft.azure.kusto.ingest.v2.models.{Status, StatusResponse}
 import com.microsoft.kusto.spark.utils.{KustoDataSourceUtils => KDSU}
 
 import java.time.Duration
+import java.util.concurrent.{CompletableFuture, TimeUnit}
 
 /**
  * Self-contained status tracker for kusto-ingest-v2 SDK ingestion operations. Uses the SDK's
@@ -27,48 +28,53 @@ object IngestV2StatusTracker {
    *   true if all operations completed successfully, false if any failed
    */
   def waitForCompletion(
-      operations: List[IngestionOperation],
+      operations: List[IngestV2SubmittedOperation],
       queuedClient: QueuedIngestClient,
-      timeout: Duration): Boolean = {
+      timeout: Duration): Boolean =
+    waitForCompletion(
+      operations,
+      timeout,
+      (op, remaining) => queuedClient.pollForCompletion(op, DefaultPollingInterval, remaining),
+      () => System.nanoTime())
 
-    if (operations.isEmpty) return true
-
-    KDSU.logInfo(
-      myName,
-      s"Waiting for ${operations.size} ingestion operations to complete (timeout: $timeout)")
-
-    val results = operations.map { op =>
+  private[v2] def waitForCompletion(
+      operations: List[IngestV2SubmittedOperation],
+      timeout: Duration,
+      poll: (IngestionOperation, Duration) => CompletableFuture[StatusResponse],
+      nanoTime: () => Long): Boolean = {
+    val deadline = nanoTime() + timeout.toNanos
+    operations.forall { record =>
+      val op = record.toSdkOperation
+      var future: CompletableFuture[StatusResponse] = null
       try {
-        val statusResponse: StatusResponse = queuedClient
-          .pollForCompletion(op, DefaultPollingInterval, timeout)
-          .join()
-
-        val status = statusResponse.getStatus
-        val succeeded = Option(status.getSucceeded).map(_.longValue()).getOrElse(0L)
-        val failed = Option(status.getFailed).map(_.longValue()).getOrElse(0L)
-        val inProgress = Option(status.getInProgress).map(_.longValue()).getOrElse(0L)
-
-        KDSU.logDebug(
-          myName,
-          s"Operation ${op.getOperationId}: succeeded=$succeeded, failed=$failed, inProgress=$inProgress")
-
-        failed == 0 && inProgress == 0
+        val remaining = deadline - nanoTime()
+        if (remaining <= 0) false
+        else {
+          future = poll(op, Duration.ofNanos(remaining))
+          val waitNanos = deadline - nanoTime()
+          if (waitNanos <= 0) false
+          else {
+            val response = future.get(waitNanos, TimeUnit.NANOSECONDS)
+            isSuccess(Option(response).map(_.getStatus).orNull, record.blobCount)
+          }
+        }
       } catch {
         case e: Exception =>
           KDSU.logError(myName, s"Failed to poll operation ${op.getOperationId}: ${e.getMessage}")
           false
+      } finally {
+        if (future != null && !future.isDone) future.cancel(true)
       }
     }
+  }
 
-    val allSucceeded = results.forall(identity)
-    if (allSucceeded) {
-      KDSU.logInfo(myName, s"All ${operations.size} operations completed successfully")
-    } else {
-      KDSU.logError(
-        myName,
-        s"Some operations failed: ${results.count(identity)}/${results.size} succeeded")
-    }
-    allSucceeded
+  private[v2] def isSuccess(status: Status, blobCount: Int): Boolean = {
+    def count(value: java.lang.Long): Long = Option(value).fold(0L)(_.longValue())
+    status != null && blobCount > 0 &&
+    count(status.getSucceeded) == blobCount &&
+    count(status.getFailed) == 0 &&
+    count(status.getCanceled) == 0 &&
+    count(status.getInProgress) == 0
   }
 
   /**

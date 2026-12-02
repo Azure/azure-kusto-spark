@@ -4,12 +4,10 @@
 package com.microsoft.kusto.spark.datasink.v2
 
 import com.microsoft.azure.kusto.data.ClientRequestProperties
-import com.microsoft.azure.kusto.ingest.v2.client.IngestionOperation
 import com.microsoft.kusto.spark.authentication.KustoAuthentication
 import com.microsoft.kusto.spark.common.KustoCoordinates
 import com.microsoft.kusto.spark.datasink.{IngestionFormat, WriteMode, WriteOptions}
 import com.microsoft.kusto.spark.utils.{
-  ContainerAndSas,
   KustoClientCache,
   KustoConstants => KCONST,
   KustoDataSourceUtils => KDSU
@@ -18,7 +16,7 @@ import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.util.CollectionAccumulator
 
-import java.time.{Clock, Instant}
+import java.time.Instant
 import scala.jdk.CollectionConverters._
 
 /**
@@ -29,7 +27,7 @@ import scala.jdk.CollectionConverters._
  *   - Creates its own IngestV2ClientProvider (self-contained lifecycle)
  *   - Decides queued vs streaming based on WriteMode
  *   - Handles transactional finalization (poll → move extents → cleanup)
- *   - Has NO shared state with the v1 write path
+ *   - Reuses the shared table/schema preparation performed by KustoWriter
  *
  * Note: Still uses ExtendedKustoClient for management commands (table creation, schema
  * validation, move extents) since those are not ingestion operations.
@@ -37,6 +35,18 @@ import scala.jdk.CollectionConverters._
 object IngestV2WriterOrchestrator {
   private val myName = this.getClass.getSimpleName
   private val ConnectorVersion = KCONST.ClientName
+
+  /** Reject unsupported properties before creating staging tables or starting Spark tasks. */
+  def validate(writeOptions: WriteOptions): Unit = {
+    val format =
+      if (writeOptions.writeMode == WriteMode.KustoStreaming) IngestionFormat.CSV
+      else writeOptions.ingestionFormat
+    IngestV2RequestProperties.build(
+      writeOptions.maybeSparkIngestionProperties,
+      format,
+      writeOptions.writeMode == WriteMode.Transactional)
+    ()
+  }
 
   /**
    * Main entry point: write a DataFrame to Kusto using the kusto-ingest-v2 SDK. Called from
@@ -48,53 +58,54 @@ object IngestV2WriterOrchestrator {
       authentication: KustoAuthentication,
       writeOptions: WriteOptions,
       tmpTableName: String,
-      crp: ClientRequestProperties): Unit = {
+      crp: ClientRequestProperties,
+      sinkStartTime: Instant): Unit = {
 
+    val transactional = writeOptions.writeMode == WriteMode.Transactional
     val database = tableCoordinates.database
     val table = tableCoordinates.table.get
-    val dmUrl = tableCoordinates.ingestionUrl.getOrElse(
-      s"https://ingest-${tableCoordinates.clusterUrl.stripPrefix("https://")}")
-
-    KDSU.logInfo(
-      myName,
-      s"Starting ingest-v2 write to $database.$table (mode: ${writeOptions.writeMode}, format: ${writeOptions.ingestionFormat})")
-    KDSU.logDebug(myName, s"DM URL: $dmUrl, requestId: ${writeOptions.requestId}")
-
-    // Serialize configuration for executors (avoid serializing non-serializable SDK clients)
-    val dmUrlForExecutors = dmUrl
-    val authForExecutors = authentication
-    val connectorVersionForExecutors = ConnectorVersion
-
-    // We still need the engine client for management commands (container
-    // discovery, table operations, move extents). This is shared with v1
-    // but it's only for engine/DM management, not ingestion.
-    val kustoClient = KustoClientCache.getClient(
+    lazy val kustoClient = KustoClientCache.getClient(
       tableCoordinates.clusterUrl,
       authentication,
       tableCoordinates.ingestionUrl,
       tableCoordinates.clusterAlias)
-
-    // Serialize config for executors (container access pattern - no lambda needed)
-    val clusterUrlForContainer = tableCoordinates.clusterUrl
-    val authForContainer = authentication
-    val ingestUrlForContainer = tableCoordinates.ingestionUrl
-    val clusterAliasForContainer = tableCoordinates.clusterAlias
-    val maybeStorageForContainer = writeOptions.maybeIngestionBlobStorage
-
-    val rdd = data.queryExecution.toRdd
-    val schema = data.schema
-    val sinkStartTime = Instant.now(Clock.systemUTC())
-
-    // Determine the target table for ingestion
-    val ingestionTable =
-      if (writeOptions.writeMode == WriteMode.Transactional) tmpTableName else table
-
-    val batchIdForTracing = writeOptions.requestId
-
-    // Get cached client provider on driver for transactional finalization
-    val clientProvider = IngestV2ClientCache.getClient(dmUrl, authentication, ConnectorVersion)
+    var providerToClose = Option.empty[IngestV2ClientProvider]
 
     try {
+      validate(writeOptions)
+      val dmUrl = tableCoordinates.ingestionUrl.getOrElse(
+        s"https://ingest-${tableCoordinates.clusterUrl.stripPrefix("https://")}")
+
+      KDSU.logInfo(
+        myName,
+        s"Starting ingest-v2 write to $database.$table (mode: ${writeOptions.writeMode}, format: ${writeOptions.ingestionFormat})")
+      KDSU.logDebug(myName, s"DM URL: $dmUrl, requestId: ${writeOptions.requestId}")
+
+      // Serialize configuration for executors (avoid serializing non-serializable SDK clients)
+      val dmUrlForExecutors = dmUrl
+      val authForExecutors = authentication
+      val connectorVersionForExecutors = ConnectorVersion
+
+      // Serialize config for executors (container access pattern - no lambda needed)
+      val clusterUrlForContainer = tableCoordinates.clusterUrl
+      val authForContainer = authentication
+      val ingestUrlForContainer = tableCoordinates.ingestionUrl
+      val clusterAliasForContainer = tableCoordinates.clusterAlias
+      val maybeStorageForContainer = writeOptions.maybeIngestionBlobStorage
+
+      val rdd = data.queryExecution.toRdd
+      val schema = data.schema
+
+      // Determine the target table for ingestion
+      val ingestionTable =
+        if (writeOptions.writeMode == WriteMode.Transactional) tmpTableName else table
+
+      val batchIdForTracing = writeOptions.requestId
+
+      // Get cached client provider on driver for transactional finalization
+      val clientProvider = IngestV2ClientCache.getClient(dmUrl, authentication, ConnectorVersion)
+      providerToClose = Some(clientProvider)
+
       if (writeOptions.ingestionFormat == IngestionFormat.Parquet &&
         writeOptions.writeMode != WriteMode.KustoStreaming) {
         // Parquet mode: use Spark's native Parquet writer → blob → ingest-v2
@@ -126,9 +137,6 @@ object IngestV2WriterOrchestrator {
       } else if (writeOptions.writeMode == WriteMode.KustoStreaming) {
         // Streaming mode via kusto-ingest-v2 ManagedStreamingIngestClient
         KDSU.logInfo(myName, s"Using streaming ingestion for $database.$ingestionTable")
-        val allOperations = new CollectionAccumulator[List[IngestionOperation]]
-        rdd.sparkContext.register(allOperations, "ingestV2StreamingOps")
-
         rdd.foreachPartition { rows: Iterator[InternalRow] =>
           if (rows.nonEmpty) {
             // Get cached client on executor (avoids serialization)
@@ -138,7 +146,7 @@ object IngestV2WriterOrchestrator {
                 authForExecutors,
                 connectorVersionForExecutors)
 
-            val ops = IngestV2StreamingWriter.ingestPartition(
+            IngestV2StreamingWriter.ingestPartition(
               rows,
               schema,
               database,
@@ -146,27 +154,17 @@ object IngestV2WriterOrchestrator {
               executorClientProvider.managedStreamingClient,
               writeOptions,
               batchIdForTracing)
-            allOperations.add(ops)
           }
         }
 
-        if (writeOptions.writeMode == WriteMode.Transactional) {
-          val operations = allOperations.value.asScala.flatten.toList
-          IngestV2FinalizeHelper.finalizeTransactionalIngestion(
-            operations,
-            clientProvider.queuedClient,
-            kustoClient,
-            tableCoordinates,
-            tmpTableName,
-            writeOptions,
-            crp,
-            sinkStartTime)
-        }
       } else {
         // Queued mode via kusto-ingest-v2 QueuedIngestClient (default)
         KDSU.logInfo(myName, s"Using queued CSV ingestion for $database.$ingestionTable")
-        val allOperations = new CollectionAccumulator[List[IngestionOperation]]
-        rdd.sparkContext.register(allOperations, "ingestV2QueuedOps")
+        val allOperations = if (transactional) {
+          val accumulator = new CollectionAccumulator[List[IngestV2SubmittedOperation]]
+          rdd.sparkContext.register(accumulator, "ingestV2QueuedOps")
+          Some(accumulator)
+        } else None
 
         rdd.foreachPartition { rows: Iterator[InternalRow] =>
           if (rows.nonEmpty) {
@@ -190,12 +188,12 @@ object IngestV2WriterOrchestrator {
               maybeStorageForContainer,
               writeOptions,
               batchIdForTracing)
-            allOperations.add(ops)
+            allOperations.foreach(_.add(ops))
           }
         }
 
         if (writeOptions.writeMode == WriteMode.Transactional) {
-          val operations = allOperations.value.asScala.flatten.toList
+          val operations = allOperations.get.value.asScala.flatten.toList
           IngestV2FinalizeHelper.finalizeTransactionalIngestion(
             operations,
             clientProvider.queuedClient,
@@ -212,7 +210,7 @@ object IngestV2WriterOrchestrator {
     } catch {
       case e: Exception =>
         KDSU.logError(myName, s"Ingest-v2 write failed for $database.$table: ${e.getMessage}")
-        if (writeOptions.writeMode == WriteMode.Transactional) {
+        if (transactional && writeOptions.userTempTableName.isEmpty) {
           try {
             kustoClient.cleanupIngestionByProducts(database, tmpTableName, crp)
           } catch {
@@ -222,7 +220,7 @@ object IngestV2WriterOrchestrator {
         }
         throw e
     } finally {
-      clientProvider.close()
+      providerToClose.foreach(_.close())
     }
   }
 }
