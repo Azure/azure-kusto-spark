@@ -30,6 +30,21 @@ From versions 5.2.0 and up, the connector is packaged as an uber jar to avoid co
 
 ## Usage
 
+### Ingest-v2 writes (Fabric)
+
+The hidden `enableIngestV2` option (off by default, set by the Fabric connector wrapper) lets
+queued and transactional writes use the `kusto-ingest-v2` SDK when the service's ingestion
+configuration asks for REST ingestion or OneLake uploads, for example with Fabric Private Link.
+Table creation, schema adjustment, staging tables, ingestion properties, `pollingOnDriver`,
+`timeout` and `isAsync` behave as on the existing path, and every submitted blob must succeed
+before extents are moved. Streaming writes, `ensureNoDuplicatedBlobs`, a user-provided ingestion
+storage, unsupported CSV mappings and authentication types that ingest-v2 cannot use (such as
+user-prompt authentication) keep the existing path, decided before any table is created.
+Parquet is used only with OneLake lake folders; otherwise the write uses CSV. If a synchronous
+transactional write times out or the extent move fails after it started, the commit may still
+complete: check the destination before retrying. See
+[docs/INGEST_V2_SPECS_AND_INTEGRATION.md](docs/INGEST_V2_SPECS_AND_INTEGRATION.md).
+
 ### Linking 
 
 Starting version 2.3.0, we introduce new artifact Ids: `kusto-spark_3.x_2.12` targeting Spark 3.x and Scala 2.12 

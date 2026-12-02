@@ -186,6 +186,62 @@ class WriterTests extends AnyFlatSpec with Matchers {
     } finally saved.foreach { case (key, value) => context.setLocalProperty(key, value) }
   }
 
+  it should "preserve staging when a driver-side move outcome is unknown" in {
+    import datasink.v2.IngestV2WriterOrchestrator._
+    val context = sparkSession.sparkContext
+    for (commit <- Seq(false, true)) {
+      val cleanupCalls = new java.util.concurrent.atomic.AtomicInteger()
+      val error = intercept[Exception] {
+        withFinalizationCleanup {
+          runFinalizationStep(
+            context,
+            pollingOnDriver = true,
+            "driver move",
+            uncertainCommit = commit)(
+            () => throw new java.util.concurrent.TimeoutException("move status unknown"),
+            () => throw new IllegalStateException("executor action must not run"))
+        } { _ => cleanupCalls.incrementAndGet(); () }
+      }
+      cleanupCalls.get() shouldBe (if (commit) 0 else 1)
+      permitsFallback(error) shouldBe !commit
+      if (commit) error.getMessage should include("Do not retry")
+      else error.getMessage shouldBe "move status unknown"
+    }
+  }
+
+  it should "drop staging when protecting it from merge fails, and keep it when the move fails" in {
+    import datasink.v2.IngestV2WriterOrchestrator._
+    val context = sparkSession.sparkContext
+    def fail(message: String): () => Unit = () => throw new IllegalStateException(message)
+    for (onDriver <- Seq(true, false)) {
+      val cleanupCalls = new java.util.concurrent.atomic.AtomicInteger()
+      val protectError = intercept[Exception] {
+        withFinalizationCleanup {
+          protectAndMoveExtents(context, onDriver)(
+            fail("alter failed"),
+            fail("alter failed"),
+            fail("move must not run"),
+            fail("move must not run"))
+        } { _ => cleanupCalls.incrementAndGet(); () }
+      }
+      protectError shouldNot be(an[UncertainCommitException])
+      protectError.getMessage should include("alter failed")
+      cleanupCalls.get() shouldBe 1
+
+      val moveError = intercept[UncertainCommitException] {
+        withFinalizationCleanup {
+          protectAndMoveExtents(context, onDriver)(
+            () => (),
+            () => (),
+            fail("move failed"),
+            fail("move failed"))
+        } { _ => cleanupCalls.incrementAndGet(); () }
+      }
+      moveError.getMessage should include("Do not retry")
+      cleanupCalls.get() shouldBe 1
+    }
+  }
+
   def getDF(isNestedSchema: Boolean): DataFrame = {
     val customSchema =
       if (isNestedSchema)

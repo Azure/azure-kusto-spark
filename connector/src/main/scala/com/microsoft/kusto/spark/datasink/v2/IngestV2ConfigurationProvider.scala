@@ -41,7 +41,7 @@ object IngestV2ConfigurationProvider {
   private[v2] val InitialRetryBackoff: Duration = Duration.ofSeconds(2)
   private val RequestTimeoutSeconds = 30L
 
-  private final case class CacheKey(dmUrl: String, authentication: KustoAuthentication)
+  private final case class CacheKey(dmUrl: String, credential: IngestV2CredentialKey)
   private[v2] final case class Loaded(response: ConfigurationResponse, config: IngestionConfig)
   private final case class CachedEntry(
       value: Option[Loaded],
@@ -55,7 +55,7 @@ object IngestV2ConfigurationProvider {
       IngestV2SdkLifecycle.validate()
       val result = new ConfigurationClient(
         key.dmUrl,
-        IngestV2Authentication.createTokenCredential(key.authentication, key.dmUrl),
+        IngestV2Authentication.createTokenCredential(key.credential.authentication, key.dmUrl),
         false,
         new ClientDetails(IngestV2ClientProvider.ApplicationName, KDSU.clientName, ""),
         null,
@@ -83,7 +83,7 @@ object IngestV2ConfigurationProvider {
     load(dmUrl, authentication).map(_.response)
 
   private def load(dmUrl: String, authentication: KustoAuthentication): Try[Loaded] = {
-    entries.use(CacheKey(dmUrl, authentication)) { entry =>
+    entries.use(CacheKey(dmUrl, new IngestV2CredentialKey(authentication))) { entry =>
       entry.synchronized {
         fresh(entry.cached).getOrElse(refresh(entry, Option(entry.cached).flatMap(_.value)))
       }
@@ -214,7 +214,7 @@ object IngestV2ConfigurationProvider {
       authentication: KustoAuthentication,
       response: ConfigurationResponse,
       config: IngestionConfig): Unit =
-    entries.use(CacheKey(dmUrl, authentication)) { entry =>
+    entries.use(CacheKey(dmUrl, new IngestV2CredentialKey(authentication))) { entry =>
       entry.synchronized {
         entry.cached = CachedEntry(Some(Loaded(response, config)), None, deadline(MaxCacheTtl))
       }

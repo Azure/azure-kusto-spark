@@ -49,6 +49,17 @@ object IngestV2QueuedWriter {
   private val formatter: DateTimeFormatter =
     DateTimeFormatter.ofPattern("HH-mm-ss-SSSSSS").withZone(ZoneId.systemDefault)
 
+  /** Like the existing path, blobs sealed because they are full skip batching unless disabled. */
+  private[v2] def requestProperties(
+      writeOptions: WriteOptions,
+      fullBlob: Boolean): IngestRequestProperties =
+    IngestV2RequestProperties.build(
+      writeOptions.maybeSparkIngestionProperties,
+      IngestionFormat.CSV,
+      forceSkipBatching =
+        fullBlob && !writeOptions.kustoCustomDebugWriteOptions.disableFlushImmediately,
+      enableTracking = writeOptions.writeMode == WriteMode.Transactional)
+
   def ingestPartition(
       rows: Iterator[InternalRow],
       schema: StructType,
@@ -65,19 +76,8 @@ object IngestV2QueuedWriter {
     val timeZone = TimeZone.getTimeZone(writeOptions.timeZone).toZoneId
     val blobNamePrefix =
       KustoQueryUtils.simplifyName(s"${database}_${table}_${writeOptions.requestId}")
-    val sparkProps = writeOptions.maybeSparkIngestionProperties
-    val tracked = writeOptions.writeMode == WriteMode.Transactional
-    val props =
-      IngestV2RequestProperties.build(sparkProps, IngestionFormat.CSV, enableTracking = tracked)
-    // Like the existing path, blobs sealed because they are full skip batching unless disabled.
-    val fullBlobProps =
-      if (writeOptions.kustoCustomDebugWriteOptions.disableFlushImmediately) props
-      else
-        IngestV2RequestProperties.build(
-          sparkProps,
-          IngestionFormat.CSV,
-          forceSkipBatching = true,
-          enableTracking = tracked)
+    val props = requestProperties(writeOptions, fullBlob = false)
+    val fullBlobProps = requestProperties(writeOptions, fullBlob = true)
     val target = BlobTarget(targets.pathFor(partitionId), targets.isLake, writeOptions)
 
     val pendingFull = ListBuffer[String]()

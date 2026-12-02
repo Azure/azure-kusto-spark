@@ -271,3 +271,26 @@ private[v2] class StorageProviderTokenCredential(provider: StorageTokenProvider)
   override def getTokenSync(request: TokenRequestContext): AccessToken =
     AccessTokens.fromRawToken(provider.getToken)
 }
+
+/**
+ * Cache key for an authentication. Legacy KustoAuthentication equality ignores some secrets (for
+ * example the application password), so it compares every field of the authentication instead;
+ * two credentials that differ only by a secret must not share an SDK client. Callback fields keep
+ * the callback's own equality.
+ */
+private[v2] final class IngestV2CredentialKey(val authentication: KustoAuthentication) {
+  private val fields: List[Any] = authentication match {
+    case product: Product => product.productIterator.toList
+    case other => List(other)
+  }
+
+  override def equals(other: Any): Boolean = other match {
+    case that: IngestV2CredentialKey =>
+      authentication.getClass == that.authentication.getClass && fields == that.fields
+    case _ => false
+  }
+
+  override def hashCode(): Int = (authentication.getClass, fields).hashCode()
+
+  override def toString: String = authentication.getClass.getSimpleName
+}

@@ -11,7 +11,9 @@ import com.microsoft.azure.kusto.ingest.v2.models.{
   Status
 }
 import com.microsoft.kusto.spark.authentication.{
+  AadApplicationAuthentication,
   KustoAccessTokenAuthentication,
+  KustoAuthentication,
   KustoTokenProviderAuthentication
 }
 import com.microsoft.kusto.spark.common.{KustoCoordinates, KustoDebugOptions}
@@ -925,6 +927,37 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
         .asInstanceOf[com.microsoft.azure.kusto.ingest.v2.common.CachedConfigurationData]
       data.getResponse shouldBe response
       IngestV2ConfigurationProvider.getConfiguration(dm, auth).get.maxBlobsPerBatch shouldBe 5
+    } finally IngestV2ConfigurationProvider.clearCache()
+  }
+
+  "Ingest-v2 caches" should "isolate colliding tokens and different application secrets" in {
+    val dm = "https://ingest-credential-test.kusto.windows.net"
+    def response(maxBlobs: Long) = new ConfigurationResponse(
+      new ContainerSettings(List(new ContainerInfo(storage)).asJava, null, null, null),
+      new IngestionSettings(maxBlobs, 1L, "Rest"))
+    def seed(authentication: KustoAuthentication, value: ConfigurationResponse): Unit =
+      IngestV2ConfigurationProvider.seed(
+        dm,
+        authentication,
+        value,
+        IngestionConfig.fromConfigurationResponse(value).get)
+    def cached(authentication: KustoAuthentication) =
+      IngestV2ConfigurationProvider.getResponse(dm, authentication).get
+
+    val aa = KustoAccessTokenAuthentication("Aa")
+    val bb = KustoAccessTokenAuthentication("BB")
+    val first = AadApplicationAuthentication("app", "secret-one", "tenant")
+    val second = first.copy(password = "secret-two")
+    aa.hashCode shouldBe bb.hashCode
+    first shouldEqual second // Legacy authentication equality must remain unchanged.
+    val responses = Seq(aa, bb, first, second).zipWithIndex.map { case (a, i) =>
+      a -> response(i + 1L)
+    }
+    try {
+      responses.foreach { case (a, r) => seed(a, r) }
+      responses.foreach { case (a, r) => cached(a) should be theSameInstanceAs r }
+      cached(aa.copy()) should be theSameInstanceAs responses.head._2
+      cached(first.copy()) should be theSameInstanceAs responses(2)._2
     } finally IngestV2ConfigurationProvider.clearCache()
   }
 

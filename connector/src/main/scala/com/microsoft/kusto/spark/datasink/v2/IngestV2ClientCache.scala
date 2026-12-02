@@ -9,22 +9,23 @@ import com.microsoft.kusto.spark.utils.{KustoDataSourceUtils => KDSU}
 import scala.concurrent.duration.FiniteDuration
 
 /**
- * Per-JVM cache of IngestV2ClientProvider instances, keyed by DM URL and authentication (by
- * value, like KustoClientCache). A lease protects a provider for the full SDK call.
+ * Per-JVM cache of IngestV2ClientProvider instances, keyed by DM URL and every field of the
+ * authentication (see [[IngestV2CredentialKey]]). A lease protects a provider for the full SDK
+ * call.
  */
 object IngestV2ClientCache {
   private val myName = this.getClass.getSimpleName
 
   private final case class CacheKey(
       dmUrl: String,
-      authentication: KustoAuthentication,
+      credential: IngestV2CredentialKey,
       connectorVersion: String)
 
   private val cache = new IngestV2BoundedCache[CacheKey, IngestV2ClientProvider](
     128,
     key => {
       KDSU.logInfo(myName, s"Creating IngestV2ClientProvider for DM: ${key.dmUrl}")
-      new IngestV2ClientProvider(key.dmUrl, key.authentication, key.connectorVersion)
+      new IngestV2ClientProvider(key.dmUrl, key.credential.authentication, key.connectorVersion)
     },
     _.close())
 
@@ -34,7 +35,9 @@ object IngestV2ClientCache {
       connectorVersion: String,
       timeout: FiniteDuration)(
       f: com.microsoft.azure.kusto.ingest.v2.client.QueuedIngestClient => T): T =
-    cache.use(CacheKey(dmUrl, authentication, connectorVersion), timeout)(p => f(p.queuedClient))
+    cache.use(
+      CacheKey(dmUrl, new IngestV2CredentialKey(authentication), connectorVersion),
+      timeout)(p => f(p.queuedClient))
 
   /** Closes and removes all cached clients (tests). */
   def clearCache(): Unit = {

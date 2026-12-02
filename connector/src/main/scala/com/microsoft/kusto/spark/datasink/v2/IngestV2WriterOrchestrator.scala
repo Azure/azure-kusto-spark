@@ -357,20 +357,39 @@ object IngestV2WriterOrchestrator {
       pollingOnDriver: Boolean,
       description: String,
       uncertainCommit: Boolean = false)(driver: () => Unit, executor: () => Unit): Unit = {
-    if (pollingOnDriver) driver()
+    def guarded(step: => Unit): Unit =
+      try step
+      catch {
+        case e: InterruptedException if uncertainCommit =>
+          Thread.currentThread().interrupt()
+          throw new UncertainCommitException(e)
+        case NonFatal(e) if uncertainCommit => throw new UncertainCommitException(e)
+      }
+
+    if (pollingOnDriver) guarded(driver())
     else {
       val previous = sparkContext.getLocalProperty("spark.job.description")
       try {
         sparkContext.setJobDescription(description)
-        try sparkContext.parallelize(Seq(1), numSlices = 1).foreachPartition(_ => executor())
-        catch {
-          case e: InterruptedException if uncertainCommit =>
-            Thread.currentThread().interrupt()
-            throw new UncertainCommitException(e)
-          case NonFatal(e) if uncertainCommit => throw new UncertainCommitException(e)
-        }
+        guarded(sparkContext.parallelize(Seq(1), numSlices = 1).foreachPartition(_ => executor()))
       } finally sparkContext.setJobDescription(previous)
     }
+  }
+
+  // Nothing has been moved if protecting the staging table fails, so only the move is uncertain.
+  private[kusto] def protectAndMoveExtents(sparkContext: SparkContext, pollingOnDriver: Boolean)(
+      protectOnDriver: () => Unit,
+      protectOnExecutor: () => Unit,
+      moveOnDriver: () => Unit,
+      moveOnExecutor: () => Unit): Unit = {
+    runFinalizationStep(sparkContext, pollingOnDriver, "Protecting staging table from merge")(
+      protectOnDriver,
+      protectOnExecutor)
+    runFinalizationStep(
+      sparkContext,
+      pollingOnDriver,
+      "Moving extents to target table",
+      uncertainCommit = true)(moveOnDriver, moveOnExecutor)
   }
 
   /** Operations are only kept when they are awaited (transactional writes). */
@@ -491,7 +510,13 @@ object IngestV2WriterOrchestrator {
         val crp = ctx.crp
         val sinkStartTime = ctx.sinkStartTime
         val engineAuthentication = ctx.authentication
-        val move = (client: ExtendedKustoClient) => {
+        val engineClient = () =>
+          KustoClientCache.getClient(
+            coordinates.clusterUrl,
+            engineAuthentication,
+            coordinates.ingestionUrl,
+            coordinates.clusterAlias)
+        val protect = (client: ExtendedKustoClient) =>
           client.executeEngine(
             coordinates.database,
             generateTableAlterMergePolicyCommand(
@@ -500,6 +525,7 @@ object IngestV2WriterOrchestrator {
               allowRebuild = false),
             "alterMergePolicyCommand",
             crp)
+        val move = (client: ExtendedKustoClient) =>
           client.moveExtents(
             coordinates.database,
             staging,
@@ -507,21 +533,12 @@ object IngestV2WriterOrchestrator {
             crp,
             options,
             sinkStartTime)
-        }
         markCommitStarted()
-        runFinalizationStep(
-          sparkContext,
-          options.pollingOnDriver,
-          "Moving extents to target table",
-          uncertainCommit = true)(
+        protectAndMoveExtents(sparkContext, options.pollingOnDriver)(
+          () => protect(ctx.kustoClient),
+          () => protect(engineClient()),
           () => move(ctx.kustoClient),
-          () =>
-            move(
-              KustoClientCache.getClient(
-                coordinates.clusterUrl,
-                engineAuthentication,
-                coordinates.ingestionUrl,
-                coordinates.clusterAlias)))
+          () => move(engineClient()))
         KDSU.logInfo(
           myName,
           s"write to Kusto table '${coordinates.table.get}' finished successfully " +

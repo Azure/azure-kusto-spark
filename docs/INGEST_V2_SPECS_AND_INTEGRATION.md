@@ -28,7 +28,8 @@ otherwise                                      -> ingest-v2
 ```
 
 `{dm}` is `ingestionUrl` when given, otherwise `https://ingest-<cluster host>`, the same URL the
-existing path uses. The configuration is cached per DM URL and credentials for the service's
+existing path uses. The configuration is cached per DM URL and credentials (compared field by
+field, including secrets that the connector's authentication equality ignores) for the service's
 `refreshInterval` (at most 1 hour). Only one call per key runs at a time; other writers wait for
 it. The first load is tried up to 3 times on transient errors and a failure is remembered for
 10 seconds. If a later refresh fails, the last good configuration keeps being used and the refresh
@@ -39,6 +40,7 @@ Settings that keep the existing path:
 
 - a user-provided ingestion storage (`ingestionStorage`)
 - `ensureNoDuplicatedBlobs`
+- an authentication ingest-v2 cannot use (for example user-prompt authentication)
 - the service returned lake folders but no `storageTokenProviderClasspath` is configured (CSV)
 - both an inline CSV mapping and a mapping reference
 - an inline CSV mapping not in the connector's JSON form (`columnName`, `columnType`, `properties`)
@@ -82,8 +84,19 @@ exactly as in the existing path. Only the "upload and ingest" step changes.
    does not know yet (404 or all counts zero) is retried, but fails after 15 minutes.
    Then, like `FinalizeHelper`, merge is
    disabled on the staging table, extents are moved to the target and the staging table is dropped.
-   The driver always polls; `pollingOnDriver` is not used by this path.
-7. **Async mode** (`isAsync`) runs the same steps in the background and only logs errors.
+   If nothing was submitted, polling and the move are skipped and the staging table is dropped.
+   Like the existing path, `pollingOnDriver` decides whether polling and the move run on the
+   driver or in a one-task Spark job; the default runs them in Spark jobs.
+   A synchronous write waits at most `timeout` for the whole finish. When that wait ends, the
+   finish keeps running in the background and still owns the staging table, so the outcome is
+   uncertain: check the destination before retrying. If disabling merge fails, nothing has been
+   moved yet, so the write fails and the staging table is dropped, like the existing path. If the
+   move job fails or is canceled after it was started, the staging table is kept and the error
+   says the commit is uncertain.
+   Cleanup failures are logged and never replace the original error.
+7. **Async mode** (`isAsync`) runs the same steps in the background, without the synchronous
+   `timeout` on the finish, and only logs errors. Background work inherits the caller's Spark job
+   group, scheduler pool, local properties and context class loader.
 
 ## 4. Falling back to the existing path
 
@@ -94,14 +107,19 @@ twice**:
 - the mode is transactional, the connector owns the staging table and moving extents has not
   started. The staging table is dropped and the retry uses a new staging table name.
 
-Otherwise the error is returned to the caller. Async writes never fall back. If the retry fails
+Otherwise the error is returned to the caller. Async writes apply the same rules in the
+background. If the retry fails
 too, the ingest-v2 error is attached to it as a suppressed exception.
 
 ## 5. Known limits
 
 - **Streaming** writes always use the existing path.
 - **Parquet** needs OneLake lake folders. With storage containers the write falls back to CSV with
-  a warning.
+  a warning (the CSV fallback is refused when Spark's name binding and the CSV positional binding
+  could differ). Parquet files are written over `abfss` with the Spark runtime's OneLake
+  credentials, not with a SAS, so service
+  containers whose SAS only allows writing (`sp=w`) are never used by Spark's Parquet writer; CSV
+  uploads to such containers only need write access.
 - **Staged files** in OneLake are not deleted by the connector. Neither the service nor the .NET
   SDK deletes them; folder retention should be managed on the Fabric side.
 - **Spark task retries** can submit a partition's data twice: blobs submitted by a failed task
