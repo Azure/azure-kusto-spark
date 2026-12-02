@@ -4,7 +4,7 @@
 package com.microsoft.kusto.spark.datasink.v2
 
 import com.microsoft.azure.kusto.data.ClientRequestProperties
-import com.microsoft.kusto.spark.authentication.KustoAuthentication
+import com.microsoft.kusto.spark.authentication._
 import com.microsoft.kusto.spark.common.KustoCoordinates
 import com.microsoft.kusto.spark.datasink.{IngestionFormat, WriteMode, WriteOptions}
 import com.microsoft.kusto.spark.utils.{
@@ -35,6 +35,25 @@ import scala.jdk.CollectionConverters._
 object IngestV2WriterOrchestrator {
   private val myName = this.getClass.getSimpleName
   private val ConnectorVersion = KCONST.ClientName
+
+  def compatibilityReason(
+      coordinates: KustoCoordinates,
+      authentication: KustoAuthentication,
+      options: WriteOptions): Option[String] = {
+    val supportedAuth = authentication match {
+      case _: AadApplicationAuthentication | _: AadApplicationCertificateAuthentication |
+          _: ManagedIdentityAuthentication | _: KustoAccessTokenAuthentication |
+          _: KustoTokenProviderAuthentication | _: KeyVaultAppAuthentication =>
+        true
+      case _ => false
+    }
+    if (!supportedAuth) Some("the authentication type requires the existing ingestion path")
+    else if (options.kustoCustomDebugWriteOptions.ensureNoDuplicatedBlobs)
+      Some("ensureNoDuplicatedBlobs requires the existing ingestion path")
+    else if (options.writeMode == WriteMode.KustoStreaming && coordinates.ingestionUrl.isDefined)
+      Some("a custom streaming ingestion endpoint requires separate engine and DM clients")
+    else IngestV2RequestProperties.compatibilityReason(options.maybeSparkIngestionProperties)
+  }
 
   /** Reject unsupported properties before creating staging tables or starting Spark tasks. */
   def validate(writeOptions: WriteOptions): Unit = {
@@ -70,6 +89,7 @@ object IngestV2WriterOrchestrator {
       tableCoordinates.ingestionUrl,
       tableCoordinates.clusterAlias)
     var providerToClose = Option.empty[IngestV2ClientProvider]
+    var finalizationOwnsCleanup = false
 
     try {
       validate(writeOptions)
@@ -105,6 +125,20 @@ object IngestV2WriterOrchestrator {
       // Get cached client provider on driver for transactional finalization
       val clientProvider = IngestV2ClientCache.getClient(dmUrl, authentication, ConnectorVersion)
       providerToClose = Some(clientProvider)
+      def finalizeOperations(operations: List[IngestV2SubmittedOperation]): Unit = {
+        IngestV2FinalizeHelper.finalizeTransactionalIngestion(
+          operations,
+          clientProvider.queuedClient,
+          kustoClient,
+          tableCoordinates,
+          tmpTableName,
+          writeOptions,
+          crp,
+          sinkStartTime,
+          data.sparkSession.sparkContext,
+          authentication,
+          () => { finalizationOwnsCleanup = true })
+      }
 
       if (writeOptions.ingestionFormat == IngestionFormat.Parquet &&
         writeOptions.writeMode != WriteMode.KustoStreaming) {
@@ -124,15 +158,7 @@ object IngestV2WriterOrchestrator {
           batchIdForTracing)
 
         if (writeOptions.writeMode == WriteMode.Transactional) {
-          IngestV2FinalizeHelper.finalizeTransactionalIngestion(
-            operations,
-            clientProvider.queuedClient,
-            kustoClient,
-            tableCoordinates,
-            tmpTableName,
-            writeOptions,
-            crp,
-            sinkStartTime)
+          finalizeOperations(operations)
         }
       } else if (writeOptions.writeMode == WriteMode.KustoStreaming) {
         // Streaming mode via kusto-ingest-v2 ManagedStreamingIngestClient
@@ -194,15 +220,7 @@ object IngestV2WriterOrchestrator {
 
         if (writeOptions.writeMode == WriteMode.Transactional) {
           val operations = allOperations.get.value.asScala.flatten.toList
-          IngestV2FinalizeHelper.finalizeTransactionalIngestion(
-            operations,
-            clientProvider.queuedClient,
-            kustoClient,
-            tableCoordinates,
-            tmpTableName,
-            writeOptions,
-            crp,
-            sinkStartTime)
+          finalizeOperations(operations)
         }
       }
 
@@ -210,7 +228,7 @@ object IngestV2WriterOrchestrator {
     } catch {
       case e: Exception =>
         KDSU.logError(myName, s"Ingest-v2 write failed for $database.$table: ${e.getMessage}")
-        if (transactional && writeOptions.userTempTableName.isEmpty) {
+        if (transactional && !finalizationOwnsCleanup && writeOptions.userTempTableName.isEmpty) {
           try {
             kustoClient.cleanupIngestionByProducts(database, tmpTableName, crp)
           } catch {

@@ -424,6 +424,38 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     unfinished.isCancelled shouldBe true
   }
 
+  it should "not combine full-blob forced flush with remainder batching properties" in {
+    val client = mock(classOf[MultiIngestClient], withSettings().mockMaker("mock-maker-subclass"))
+    when(client.getMaxSourcesPerMultiIngestJava())
+      .thenReturn(CompletableFuture.completedFuture(Integer.valueOf(20)))
+    val submitted = scala.collection.mutable.ListBuffer[(Int, Boolean)]()
+    when(
+      client.ingestAsyncJava(
+        anyString(),
+        anyString(),
+        any[java.util.List[BlobSource]](),
+        any[IngestRequestProperties]()))
+      .thenAnswer((invocation: InvocationOnMock) => {
+        val sources = invocation.getArgument[java.util.List[BlobSource]](2)
+        val props = invocation.getArgument[IngestRequestProperties](3)
+        submitted += ((
+          sources.size(),
+          Option(props.getSkipBatching).contains(java.lang.Boolean.TRUE)))
+        CompletableFuture.completedFuture(
+          new ExtendedIngestResponse(new IngestResponse("op"), IngestKind.QUEUED))
+      })
+    val blobs = List(
+      BlobSourceWithInfo("https://account/container/full-1", 1, fullBlob = true),
+      BlobSourceWithInfo("https://account/container/full-2", 1, fullBlob = true),
+      BlobSourceWithInfo("https://account/container/remainder", 1))
+    val options = WriteOptions(kustoCustomDebugWriteOptions = KustoCustomDebugWriteOptions())
+    IngestV2QueuedWriter
+      .ingestBatch(client, "db", "table", blobs, options)
+      .map(_.blobCount)
+      .sum shouldBe 3
+    submitted.toSet shouldBe Set((2, true), (1, false))
+  }
+
   private def withManagementClient(
       test: (KustoCoordinates, KustoAccessTokenAuthentication, ManagementStub) => Unit): Unit = {
     val auth = KustoAccessTokenAuthentication(UUID.randomUUID().toString)
@@ -445,18 +477,22 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     val cleaned = new AtomicInteger()
     val cleanupDone = new CountDownLatch(1)
     val moved = new AtomicInteger()
+    val mergePolicies = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     @volatile var mapping: SparkIngestionProperties = _
     @volatile var onMove: () => Unit = () => ()
+    @volatile var onCleanup: () => Unit = () => ()
     override def executeEngine(
         database: String,
         command: String,
         activityName: String,
         crp: ClientRequestProperties,
         isMgmtCommand: Boolean,
-        retryConfig: Option[RetryConfig]): KustoOperationResult =
+        retryConfig: Option[RetryConfig]): KustoOperationResult = {
+      if (activityName == "alterMergePolicyCommand") mergePolicies.add(command)
       new KustoOperationResult(
         """{"Tables":[{"TableName":"Table_0","Columns":[{"ColumnName":"Column","DataType":"Object","ColumnType":"dynamic"}],"Rows":[[{"Name":"id","Type":"System.Int64","CslType":"long"}]]}]}""",
         "v1")
+    }
     override def initializeTablesBySchema(
         coordinates: KustoCoordinates,
         temp: String,
@@ -485,6 +521,7 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
         database: String,
         temp: String,
         crp: ClientRequestProperties): Unit = {
+      onCleanup()
       cleaned.incrementAndGet()
       cleanupDone.countDown()
       ()
@@ -494,7 +531,7 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       throw new IllegalStateException("intentional worker failure before upload")
   }
 
-  "KustoWriter ingest-v2 dispatch" should "prepare staging and schema mappings before one transactional finalization" in {
+  "KustoWriter ingest-v2 dispatch" should "prepare schema mappings but skip extent moves for empty writes" in {
     withManagementClient { (coordinates, auth, client) =>
       val options = WriteOptions(
         useIngestV2 = true,
@@ -503,8 +540,43 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       KustoWriter.write(None, spark.range(0).toDF(), coordinates, auth, options, null)
       client.initialized.get() shouldBe 1
       client.mapping.csvMapping should include("id")
-      client.moved.get() shouldBe 1
+      client.moved.get() shouldBe 0
       client.cleaned.get() shouldBe 1
+    }
+  }
+
+  it should "route native inline mappings to legacy without changing their JSON" in {
+    withManagementClient { (coordinates, auth, client) =>
+      val native = """[{"Column":"id","Properties":{"Ordinal":"0"}}]"""
+      val options = WriteOptions(
+        useIngestV2 = true,
+        maybeSparkIngestionProperties = Some(new SparkIngestionProperties(csvMapping = native)),
+        kustoCustomDebugWriteOptions = KustoCustomDebugWriteOptions())
+      KustoWriter.write(None, spark.range(0).toDF(), coordinates, auth, options, null)
+      client.mapping.csvMapping shouldBe native
+      client.initialized.get() shouldBe 1
+      client.moved.get() shouldBe 0
+      client.cleaned.get() shouldBe 1
+    }
+  }
+
+  it should "protect staging from merging and rebuilding before moving extents" in {
+    withManagementClient { (coordinates, _, client) =>
+      client.onMove = () => {
+        client.mergePolicies.size() shouldBe 1
+        client.mergePolicies.peek() should include(""""AllowMerge":"false"""")
+        client.mergePolicies.peek() should include(""""AllowRebuild":"false"""")
+      }
+      val options = WriteOptions(kustoCustomDebugWriteOptions = KustoCustomDebugWriteOptions())
+      IngestV2FinalizeHelper.protectAndMove(
+        client,
+        coordinates.database,
+        "staging",
+        coordinates.table.get,
+        null,
+        options,
+        Instant.now())
+      client.moved.get() shouldBe 1
     }
   }
 
@@ -512,6 +584,7 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     withManagementClient { (coordinates, auth, client) =>
       val options = WriteOptions(
         useIngestV2 = true,
+        ingestionFormat = IngestionFormat.Parquet,
         maybeSparkIngestionProperties =
           Some(new SparkIngestionProperties(csvMapping = """[{"unknown":"shape"}]""")),
         kustoCustomDebugWriteOptions = KustoCustomDebugWriteOptions())
@@ -529,7 +602,7 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       val entered = new CountDownLatch(1)
       val release = new CountDownLatch(1)
       val finished = new CountDownLatch(1)
-      client.onMove = () => {
+      client.onCleanup = () => {
         entered.countDown()
         try release.await(10, TimeUnit.SECONDS)
         finally finished.countDown()
@@ -617,9 +690,16 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
                 Some(new SparkIngestionProperties(creationTime = creationTime)),
               kustoCustomDebugWriteOptions = KustoCustomDebugWriteOptions())
             an[UnsupportedOperationException] should be thrownBy {
-              KustoWriter.write(None, spark.range(0).toDF(), coordinates, auth, options, null)
+              IngestV2WriterOrchestrator.write(
+                spark.range(0).toDF(),
+                coordinates,
+                auth,
+                options,
+                "prepared-staging",
+                null,
+                Instant.now())
             }
-            client.initialized.get() shouldBe (if (staging.isDefined) 0 else 1)
+            client.initialized.get() shouldBe 0
             client.moved.get() shouldBe 0
             client.cleaned.get() shouldBe (if (staging.isDefined) 0 else 1)
           } finally KustoClientCache.clientCache.remove(key)

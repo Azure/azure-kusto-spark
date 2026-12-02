@@ -5,49 +5,34 @@ package com.microsoft.kusto.spark.datasink.v2
 
 import com.microsoft.azure.kusto.data.ClientRequestProperties
 import com.microsoft.azure.kusto.ingest.v2.client.QueuedIngestClient
+import com.microsoft.kusto.spark.authentication.KustoAuthentication
 import com.microsoft.kusto.spark.common.KustoCoordinates
 import com.microsoft.kusto.spark.datasink.WriteOptions
-import com.microsoft.kusto.spark.utils.{ExtendedKustoClient, KustoDataSourceUtils => KDSU}
+import com.microsoft.kusto.spark.utils.{ExtendedKustoClient, KustoClientCache, KustoConstants}
+import com.microsoft.kusto.spark.utils.{KustoDataSourceUtils => KDSU}
+import com.microsoft.kusto.spark.utils.CslCommandsGenerator.generateTableAlterMergePolicyCommand
+import org.apache.spark.SparkContext
 
 import java.time.{Duration, Instant}
+import java.util.concurrent.atomic.AtomicBoolean
+import scala.concurrent.{Await, TimeoutException}
 
-/**
- * Self-contained finalization helper for the kusto-ingest-v2 SDK transactional write path.
- * Handles:
- *   - Polling for ingestion completion via kusto-ingest-v2 SDK REST status
- *   - Moving extents from temp table to destination table
- *   - Cleaning up temp table on success
- *
- * This duplicates the transactional finalization logic from v1's FinalizeHelper but uses
- * kusto-ingest-v2 SDK's REST-based status tracking instead of queue polling.
- *
- * Note: We still use ExtendedKustoClient for management commands (move extents, drop table) since
- * those are engine operations not related to ingestion.
- */
 object IngestV2FinalizeHelper {
-  private val myName = this.getClass.getSimpleName
 
-  /**
-   * Finalizes transactional ingestion: waits for all operations to complete, then moves extents
-   * from temp table to destination table.
-   *
-   * @param operations
-   *   All ingestion operations from all partitions
-   * @param queuedClient
-   *   kusto-ingest-v2 SDK client for status tracking
-   * @param kustoClient
-   *   Engine client for management commands (move extents)
-   * @param coordinates
-   *   Destination table coordinates
-   * @param tmpTableName
-   *   Temporary staging table name
-   * @param writeOptions
-   *   Write configuration
-   * @param crp
-   *   Client request properties
-   * @param sinkStartTime
-   *   Time when the sink started
-   */
+  /** The driver closure may contain SDK clients and must never be serialized into a Spark job. */
+  private[v2] def runFinalizationStep(sc: SparkContext, onDriver: Boolean, description: String)(
+      driver: () => Unit,
+      executor: () => Unit): Unit = {
+    if (onDriver) driver()
+    else {
+      val previous = sc.getLocalProperty("spark.job.description")
+      try {
+        sc.setJobDescription(description)
+        sc.parallelize(Seq(1), numSlices = 1).foreach(_ => executor())
+      } finally sc.setLocalProperty("spark.job.description", previous)
+    }
+  }
+
   def finalizeTransactionalIngestion(
       operations: List[IngestV2SubmittedOperation],
       queuedClient: QueuedIngestClient,
@@ -56,42 +41,146 @@ object IngestV2FinalizeHelper {
       tmpTableName: String,
       writeOptions: WriteOptions,
       crp: ClientRequestProperties,
-      sinkStartTime: Instant): Unit = {
-
+      sinkStartTime: Instant,
+      sc: SparkContext,
+      authentication: KustoAuthentication,
+      takeCleanupOwnership: () => Unit = () => ()): Unit = {
     val timeout = Duration.ofMillis(writeOptions.timeout.toMillis)
+    val dmUrl = coordinates.ingestionUrl.getOrElse(
+      s"https://ingest-${coordinates.clusterUrl.stripPrefix("https://")}")
+    val requestContext = IngestV2RequestContext.capture(crp)
     val database = coordinates.database
-    val destinationTable = coordinates.table.get
+    val table = coordinates.table.get
 
-    KDSU.logInfo(
-      myName,
-      s"Finalizing transactional ingestion: polling ${operations.size} operations (timeout: $timeout)")
+    def requireSuccess(success: Boolean): Unit =
+      if (!success)
+        throw new IllegalStateException("Transactional ingest-v2 status did not fully succeed")
 
-    // Step 1: Wait for all ingestion operations to complete
-    val allSucceeded = IngestV2StatusTracker.waitForCompletion(operations, queuedClient, timeout)
+    takeCleanupOwnership()
+    complete(sc, operations.nonEmpty, writeOptions)(
+      pollDriver = () =>
+        requireSuccess(
+          IngestV2StatusTracker.waitForCompletion(operations, queuedClient, timeout)),
+      pollExecutor = () => {
+        val client = IngestV2ClientCache
+          .getClient(dmUrl, authentication, KustoConstants.ClientName)
+          .queuedClient
+        if (!IngestV2StatusTracker.waitForCompletion(operations, client, timeout))
+          throw new IllegalStateException("Transactional ingest-v2 status did not fully succeed")
+      },
+      moveDriver = () =>
+        protectAndMove(
+          kustoClient,
+          database,
+          tmpTableName,
+          table,
+          crp,
+          writeOptions,
+          sinkStartTime),
+      moveExecutor = () => {
+        val client = KustoClientCache.getClient(
+          coordinates.clusterUrl,
+          authentication,
+          coordinates.ingestionUrl,
+          coordinates.clusterAlias)
+        val requestProperties = requestContext.map(_.restore()).orNull
+        protectAndMove(
+          client,
+          database,
+          tmpTableName,
+          table,
+          requestProperties,
+          writeOptions,
+          sinkStartTime)
+      },
+      cleanup = () => kustoClient.cleanupIngestionByProducts(database, tmpTableName, crp))
+  }
 
-    if (!allSucceeded) {
-      // The orchestrator cleans up connector-owned staging tables on failure.
-      throw new RuntimeException(
-        s"Transactional ingestion failed: some operations did not complete successfully. " +
-          s"Staging table: '$tmpTableName'.")
+  private[v2] def protectAndMove(
+      client: ExtendedKustoClient,
+      database: String,
+      staging: String,
+      table: String,
+      crp: ClientRequestProperties,
+      options: WriteOptions,
+      started: Instant): Unit = {
+    val policy =
+      generateTableAlterMergePolicyCommand(staging, allowMerge = false, allowRebuild = false)
+    client.executeEngine(database, policy, "alterMergePolicyCommand", crp)
+    client.moveExtents(database, staging, table, crp, options, started)
+  }
+
+  /** Once entered, this workflow (not its caller) owns staging cleanup, even after a timeout. */
+  private[v2] def complete(sc: SparkContext, hasOperations: Boolean, options: WriteOptions)(
+      pollDriver: () => Unit,
+      pollExecutor: () => Unit,
+      moveDriver: () => Unit,
+      moveExecutor: () => Unit,
+      cleanup: () => Unit): Unit = {
+    val moveStarted = new AtomicBoolean(false)
+    def finish(): Unit = {
+      var succeeded = false
+      var preserveStaging = false
+      var primaryFailure: Throwable = null
+      try {
+        if (hasOperations) {
+          runFinalizationStep(sc, options.pollingOnDriver, "Polling on ingestion results")(
+            pollDriver,
+            pollExecutor)
+          // A timeout after dispatch cannot establish whether the atomic move committed.
+          moveStarted.set(true)
+          runFinalizationStep(sc, options.pollingOnDriver, "Moving extents to target table")(
+            moveDriver,
+            moveExecutor)
+        }
+        succeeded = true
+      } catch {
+        case error: Exception if moveStarted.get() =>
+          preserveStaging = true
+          if (error.isInstanceOf[InterruptedException]) Thread.currentThread().interrupt()
+          val message =
+            "Ingest-v2 move failed after dispatch; the commit outcome is uncertain. " +
+              "Staging is preserved; do not blindly retry this write."
+          KDSU.logWarn(getClass.getSimpleName, message)
+          val uncertain = new IngestV2UncertainCommitException(message, error)
+          primaryFailure = uncertain
+          throw uncertain
+        case error: Throwable =>
+          primaryFailure = error
+          throw error
+      } finally {
+        if (succeeded || (!preserveStaging && options.userTempTableName.isEmpty)) {
+          if (primaryFailure == null) cleanup()
+          else {
+            try cleanup()
+            catch {
+              case cleanupFailure: Exception =>
+                if (cleanupFailure ne primaryFailure) primaryFailure.addSuppressed(cleanupFailure)
+                KDSU.logWarn(
+                  getClass.getSimpleName,
+                  s"Staging cleanup also failed after finalization failure: $cleanupFailure")
+            }
+          }
+        }
+      }
+
     }
 
-    // Step 2: Move extents from temp table to destination table
-    KDSU.logInfo(myName, s"Moving extents from '$tmpTableName' to '$destinationTable'")
-
-    kustoClient.moveExtents(
-      database,
-      tmpTableName,
-      destinationTable,
-      crp,
-      writeOptions,
-      sinkStartTime)
-
-    // Step 3: Cleanup temp table
-    kustoClient.cleanupIngestionByProducts(database, tmpTableName, crp)
-
-    KDSU.logInfo(
-      myName,
-      s"Transactional ingestion finalized successfully for $database.$destinationTable")
+    if (options.isAsync) finish()
+    else {
+      val work = IngestV2Async.submit(s"kusto-finalize-${options.requestId}")(finish())
+      try Await.ready(work, options.timeout)
+      catch {
+        case _: TimeoutException =>
+          throw new TimeoutException(
+            "Ingest-v2 finalization timed out; the commit outcome is uncertain. " +
+              "Do not retry without checking destination. " +
+              "Background finalization may still move extents and retains staging cleanup ownership.")
+      }
+      work.value.get.get
+    }
   }
 }
+
+private[v2] final class IngestV2UncertainCommitException(message: String, cause: Throwable)
+    extends RuntimeException(message, cause)

@@ -27,6 +27,15 @@ private[v2] object IngestV2RequestProperties {
 
   private def nonBlank(value: String): Option[String] = Option(value).filter(_.trim.nonEmpty)
 
+  def compatibilityReason(properties: Option[SparkIngestionProperties]): Option[String] =
+    properties.flatMap { p =>
+      if (nonBlank(p.csvMapping).isDefined && nonBlank(p.csvMappingNameReference).isDefined)
+        Some("both inline and named CSV mappings are set")
+      else if (nonBlank(p.csvMapping).isDefined && parseCsvMapping(p.csvMapping).isEmpty)
+        Some("the inline CSV mapping requires the existing ingestion path")
+      else None
+    }
+
   private[v2] def parseCsvMapping(json: String): Option[java.util.List[ColumnMapping]] =
     Try(mapper.readTree(json)).toOption
       .filter(n => n != null && n.isArray && n.size() > 0)
@@ -51,7 +60,8 @@ private[v2] object IngestV2RequestProperties {
   def build(
       properties: Option[SparkIngestionProperties],
       format: IngestionFormat,
-      enableTracking: Boolean): IngestRequestProperties = {
+      enableTracking: Boolean,
+      forceSkipBatching: Boolean = false): IngestRequestProperties = {
     properties.foreach { p =>
       val inline = nonBlank(p.csvMapping).isDefined
       val reference = nonBlank(p.csvMappingNameReference).isDefined
@@ -82,6 +92,7 @@ private[v2] object IngestV2RequestProperties {
         .foreach(columns =>
           builder.withIngestionMapping(new IngestionMapping(columns, IngestionMappingType.CSV)))
     }
+    if (forceSkipBatching) builder.withSkipBatching(true)
     builder.build()
   }
 }

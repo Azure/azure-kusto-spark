@@ -36,19 +36,38 @@ Set `useIngestV2=true` to use the ingest-v2 SDK with transactional, queued, or
 managed-streaming writes. The existing table creation, schema adjustment, staging
 mapping, and asynchronous-write options still apply. Only transactional writes
 collect and await operation status; every submitted blob must succeed before
-extents are moved.
+extents are moved. Empty writes do not move extents. `pollingOnDriver` controls
+both polling and moving; its default runs these steps in Spark executor jobs.
 CSV and Parquet requests contain at most 20 blobs, or the service-advertised
 maximum when lower. Reading that limit is bounded by the write timeout and a
 30-second configuration timeout.
 
 CSV writes preserve inline connector-generated mappings, mapping references,
-tags, creation time, and batching options. Unsupported inline mapping shapes,
-conflicting mappings, or CSV mappings with Parquet are rejected before ingestion.
+tags, creation time, and batching options. Full CSV blobs skip service batching
+unless `disableFlushImmediately` is set; the final remainder uses the user's
+flush setting. Native/unsupported inline mappings, conflicting mappings,
+unsupported authentication (including user-prompt authentication),
+`ensureNoDuplicatedBlobs`, and custom streaming ingestion URLs select the
+existing ingestion path before staging or submission. This preserves legacy
+mapping, authentication, separate engine/DM endpoint, and retry-tag behavior.
+Parquet does not silently downgrade to CSV: CSV mappings and incompatible
+options are rejected before ingestion.
 Parquet writes use a fresh, non-overwriting staging directory per attempt and
 per-write storage credentials. Failed workers do not drop user-provided staging
 tables; early planning or client-initialization failures also clean up only
-connector-owned staging. Asynchronous worker/finalization failures are logged, not returned to the
-already-returned caller.
+connector-owned staging. Asynchronous writes inherit the caller's Spark job
+group, scheduler pool, custom local properties, and context classloader.
+Asynchronous failures are logged, not returned to the already-returned caller.
+Synchronous finalization has one caller-visible timeout across polling and
+moving. A timeout does not cancel an in-flight commit: the outcome can be
+uncertain, and background finalization retains staging cleanup ownership.
+Even a timeout during polling may be followed by a background move and commit.
+Do not retry without checking the destination. Cleanup failures are suppressed
+on the original finalization failure rather than replacing it.
+Polling cancellation is terminal and never retries the write through the
+existing path. A failure or cancellation after move dispatch preserves staging
+and reports an uncertain commit; do not blindly retry it. Job-group attribution
+does not imply that plain `cancelJobGroup` cancels jobs submitted later.
 
 ### Linking 
 

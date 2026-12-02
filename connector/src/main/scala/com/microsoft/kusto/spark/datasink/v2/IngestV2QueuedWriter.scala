@@ -100,7 +100,10 @@ object IngestV2QueuedWriter {
 
       if (blobWriter.csvWriter.getCounter >= maxBlobSize) {
         finalizeBlobWrite(blobWriter)
-        completedBlobs += BlobSourceWithInfo(blobWriter.blobUrl, blobWriter.csvWriter.getCounter)
+        completedBlobs += BlobSourceWithInfo(
+          blobWriter.blobUrl,
+          blobWriter.csvWriter.getCounter,
+          fullBlob = true)
 
         KDSU.logDebug(
           myName,
@@ -159,41 +162,46 @@ object IngestV2QueuedWriter {
       blobs: List[BlobSourceWithInfo],
       writeOptions: WriteOptions): List[IngestV2SubmittedOperation] = {
 
-    val blobSources = blobs.map { b =>
-      new BlobSource(b.blobUrl, Format.csv, UUID.randomUUID(), CompressionType.GZIP)
-    }
-
-    val props = buildIngestRequestProperties(writeOptions)
     val operations = ListBuffer[IngestV2SubmittedOperation]()
-    IngestV2Batching
-      .batches(blobSources, queuedClient, Duration.ofMillis(writeOptions.timeout.toMillis))
-      .foreach { batch =>
-        KDSU.logInfo(myName, s"Ingesting batch of ${batch.size} blobs to $database.$table")
-
-        val response: ExtendedIngestResponse = queuedClient
-          .ingestAsyncJava(database, table, batch.asJava, props)
-          .join()
-
-        val operationId = response.getIngestResponse.getIngestionOperationId
-        KDSU.logDebug(myName, s"Batch ingestion operationId: $operationId")
-        if (writeOptions.writeMode == WriteMode.Transactional) {
-          operations += IngestV2SubmittedOperation(
-            operationId,
-            database,
-            table,
-            response.getIngestionType.name(),
-            batch.size)
-        }
+    // Full blobs and the final remainder can require different batching properties.
+    blobs.groupBy(_.fullBlob).foreach { case (fullBlob, compatible) =>
+      val blobSources = compatible.map { b =>
+        new BlobSource(b.blobUrl, Format.csv, UUID.randomUUID(), CompressionType.GZIP)
       }
+      val props = buildIngestRequestProperties(writeOptions, fullBlob)
+      IngestV2Batching
+        .batches(blobSources, queuedClient, Duration.ofMillis(writeOptions.timeout.toMillis))
+        .foreach { batch =>
+          KDSU.logInfo(myName, s"Ingesting batch of ${batch.size} blobs to $database.$table")
+
+          val response: ExtendedIngestResponse = queuedClient
+            .ingestAsyncJava(database, table, batch.asJava, props)
+            .join()
+
+          val operationId = response.getIngestResponse.getIngestionOperationId
+          KDSU.logDebug(myName, s"Batch ingestion operationId: $operationId")
+          if (writeOptions.writeMode == WriteMode.Transactional) {
+            operations += IngestV2SubmittedOperation(
+              operationId,
+              database,
+              table,
+              response.getIngestionType.name(),
+              batch.size)
+          }
+        }
+    }
     operations.toList
   }
 
   private[v2] def buildIngestRequestProperties(
-      writeOptions: WriteOptions): IngestRequestProperties = {
+      writeOptions: WriteOptions,
+      fullBlob: Boolean = false): IngestRequestProperties = {
     IngestV2RequestProperties.build(
       writeOptions.maybeSparkIngestionProperties,
       IngestionFormat.CSV,
-      writeOptions.writeMode == WriteMode.Transactional)
+      writeOptions.writeMode == WriteMode.Transactional,
+      forceSkipBatching =
+        fullBlob && !writeOptions.kustoCustomDebugWriteOptions.disableFlushImmediately)
   }
 
   private def createBlobWriter(
@@ -243,4 +251,4 @@ private[v2] case class V2BlobWriteResource(
     csvWriter: CountingWriter,
     blobUrl: String)
 
-private[v2] case class BlobSourceWithInfo(blobUrl: String, size: Long)
+private[v2] case class BlobSourceWithInfo(blobUrl: String, size: Long, fullBlob: Boolean = false)

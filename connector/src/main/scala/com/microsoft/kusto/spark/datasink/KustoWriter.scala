@@ -136,8 +136,22 @@ object KustoWriter {
     if (!shouldIngest) {
       KDSU.logInfo(className, s"$IngestSkippedTrace '$table'")
     } else {
-      if (writeOptions.useIngestV2) {
-        v2.IngestV2WriterOrchestrator.validate(rebuiltOptions)
+      val useIngestV2 = writeOptions.useIngestV2 && {
+        val parquet = writeOptions.ingestionFormat == IngestionFormat.Parquet &&
+          writeOptions.writeMode != WriteMode.KustoStreaming
+        if (parquet) v2.IngestV2WriterOrchestrator.validate(rebuiltOptions)
+        v2.IngestV2WriterOrchestrator
+          .compatibilityReason(tableCoordinates, authentication, rebuiltOptions) match {
+          case Some(reason) if parquet =>
+            throw new IllegalArgumentException(
+              s"Parquet ingest-v2 cannot use these options: $reason")
+          case Some(reason) =>
+            KDSU.logInfo(className, s"Using the existing ingestion path: $reason")
+            false
+          case None =>
+            v2.IngestV2WriterOrchestrator.validate(rebuiltOptions)
+            true
+        }
       }
       if (writeOptions.userTempTableName.isDefined) {
         if (kustoClient
@@ -180,7 +194,7 @@ object KustoWriter {
           className,
           "It's not recommended to set flushImmediately to true on production")
       }
-      if (writeOptions.useIngestV2) {
+      if (useIngestV2) {
         def ingestV2(): Unit = v2.IngestV2WriterOrchestrator.write(
           data,
           tableCoordinates,
@@ -190,11 +204,13 @@ object KustoWriter {
           crp,
           getCreationTime(stagingTableIngestionProperties))
         if (writeOptions.isAsync) {
-          scala.concurrent.Future(ingestV2()).onComplete {
-            case Failure(exception) =>
-              KDSU.logError(className, s"Asynchronous ingest-v2 write failed: $exception")
-            case Success(_) =>
-          }
+          v2.IngestV2Async
+            .submit(s"kusto-ingest-v2-${writeOptions.requestId}")(ingestV2())
+            .onComplete {
+              case Failure(exception) =>
+                KDSU.logError(className, s"Asynchronous ingest-v2 write failed: $exception")
+              case Success(_) =>
+            }
           KDSU.logInfo(className, s"asynchronous write to Kusto table '$table' in progress")
         } else {
           ingestV2()
