@@ -52,6 +52,12 @@ existing ingestion path before staging or submission. This preserves legacy
 mapping, authentication, separate engine/DM endpoint, and retry-tag behavior.
 Parquet does not silently downgrade to CSV: CSV mappings and incompatible
 options are rejected before ingestion.
+Parquet is written with Spark's file writer, so its staging container's SAS
+token must allow read, write, list and delete (`sp` containing `r`, `w`, `l`,
+`d`). Service-provided staging containers with write-only tokens (as observed on a
+Fabric Eventhouse) are rejected before any table is created; use CSV, or
+set `kustoIngestionStorageContainer` (a JSON array of `IngestionStorageParameters`,
+see [KustoSink.md](docs/KustoSink.md)) with a `sas` that grants these permissions.
 Parquet writes use a fresh, non-overwriting staging directory per attempt and
 per-write storage credentials. Failed workers do not drop user-provided staging
 tables; early planning or client-initialization failures also clean up only

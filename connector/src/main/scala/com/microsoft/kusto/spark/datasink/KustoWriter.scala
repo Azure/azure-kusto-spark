@@ -29,6 +29,7 @@ import com.microsoft.kusto.spark.utils.KustoConstants.{
 }
 import com.microsoft.kusto.spark.utils.{
   ByteArrayOutputStreamWithOffset,
+  ContainerAndSas,
   ExtendedKustoClient,
   KustoClientCache,
   KustoIngestionUtils,
@@ -136,6 +137,7 @@ object KustoWriter {
     if (!shouldIngest) {
       KDSU.logInfo(className, s"$IngestSkippedTrace '$table'")
     } else {
+      var parquetStaging = Option.empty[ContainerAndSas]
       val useIngestV2 = writeOptions.useIngestV2 && {
         val parquet = writeOptions.ingestionFormat == IngestionFormat.Parquet &&
           writeOptions.writeMode != WriteMode.KustoStreaming
@@ -150,6 +152,11 @@ object KustoWriter {
             false
           case None =>
             v2.IngestV2WriterOrchestrator.validate(rebuiltOptions)
+            if (parquet) {
+              parquetStaging = Some(
+                v2.IngestV2ParquetWriter
+                  .stagingFor(kustoClient, rebuiltOptions.maybeIngestionBlobStorage))
+            }
             true
         }
       }
@@ -202,7 +209,8 @@ object KustoWriter {
           rebuiltOptions,
           tmpTableName,
           crp,
-          getCreationTime(stagingTableIngestionProperties))
+          getCreationTime(stagingTableIngestionProperties),
+          parquetStaging)
         if (writeOptions.isAsync) {
           v2.IngestV2Async
             .submit(s"kusto-ingest-v2-${writeOptions.requestId}")(ingestV2())

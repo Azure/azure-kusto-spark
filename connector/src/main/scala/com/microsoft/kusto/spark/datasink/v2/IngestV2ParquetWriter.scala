@@ -6,17 +6,22 @@ package com.microsoft.kusto.spark.datasink.v2
 import com.microsoft.azure.kusto.ingest.v2.client.{MultiIngestClient, QueuedIngestClient}
 import com.microsoft.azure.kusto.ingest.v2.models.{Format, IngestRequestProperties}
 import com.microsoft.azure.kusto.ingest.v2.source.{BlobSource, CompressionType}
-import com.microsoft.kusto.spark.authentication.KustoAuthentication
 import com.microsoft.kusto.spark.datasink.{
   IngestionFormat,
   IngestionStorageParameters,
+  KustoSinkOptions,
   WriteMode,
   WriteOptions
 }
-import com.microsoft.kusto.spark.utils.{KustoClientCache, KustoDataSourceUtils => KDSU}
+import com.microsoft.kusto.spark.utils.{
+  ContainerAndSas,
+  ExtendedKustoClient,
+  KustoDataSourceUtils => KDSU
+}
 import org.apache.spark.sql.DataFrame
 
-import java.net.URI
+import java.net.{URI, URLDecoder}
+import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.util.UUID
 import scala.jdk.CollectionConverters._
@@ -33,6 +38,48 @@ import scala.jdk.CollectionConverters._
  */
 object IngestV2ParquetWriter {
   private val myName = this.getClass.getSimpleName
+
+  // Spark's file writer checks, writes, lists and renames (copy + delete) files in the container.
+  private val RequiredSasPermissions = Seq('r', 'w', 'l', 'd')
+
+  /**
+   * Permissions that the SAS explicitly lacks for Spark's file writer. Empty when the SAS does
+   * not state its permissions (for example a stored access policy), since that cannot be judged
+   * here.
+   */
+  private[v2] def missingSasPermissions(sas: String): Seq[Char] =
+    sas
+      .stripPrefix("?")
+      .split('&')
+      .collectFirst {
+        case param if param.startsWith("sp=") =>
+          URLDecoder.decode(param.stripPrefix("sp="), StandardCharsets.UTF_8)
+      }
+      .map(granted => RequiredSasPermissions.filterNot(p => granted.contains(p)))
+      .getOrElse(Nil)
+
+  /** Fails before any table is created when the staging container cannot hold Parquet output. */
+  def requireStagingAccess(container: ContainerAndSas): Unit = {
+    val missing = missingSasPermissions(container.sas)
+    if (missing.nonEmpty) {
+      throw new IllegalArgumentException(
+        "Parquet ingest-v2 writes through Spark's file writer, which needs read, write, list " +
+          "and delete access to the staging storage container, but its access token is missing " +
+          s"'${missing.mkString}'. Use the CSV ingestion format, or set " +
+          s"${KustoSinkOptions.KUSTO_INGESTION_STORAGE} to a JSON array of " +
+          "IngestionStorageParameters whose storageUrl and containerName point to your own " +
+          "container and whose sas allows read, write, list and delete.")
+    }
+  }
+
+  /** Picks the one staging container a Parquet write will use and checks it. */
+  def stagingFor(
+      client: ExtendedKustoClient,
+      maybeIngestionBlobStorage: Option[Array[IngestionStorageParameters]]): ContainerAndSas = {
+    val staging = client.getTempBlobForIngestion(maybeIngestionBlobStorage)
+    requireStagingAccess(staging)
+    staging
+  }
 
   private[v2] def outputDirectory(requestId: String, batchId: String): String =
     s"spark-ingest-v2/$requestId-$batchId-${UUID.randomUUID()}"
@@ -53,16 +100,8 @@ object IngestV2ParquetWriter {
    *   Target Kusto table
    * @param queuedClient
    *   kusto-ingest-v2 QueuedIngestClient
-   * @param clusterUrl
-   *   Kusto cluster URL
-   * @param authentication
-   *   Authentication configuration
-   * @param ingestionUrl
-   *   Optional DM ingestion URL
-   * @param clusterAlias
-   *   Optional cluster alias
-   * @param maybeIngestionBlobStorage
-   *   Optional blob storage container
+   * @param staging
+   *   Staging container already checked with [[requireStagingAccess]]
    * @param writeOptions
    *   Write configuration
    * @param batchIdForTracing
@@ -75,11 +114,7 @@ object IngestV2ParquetWriter {
       database: String,
       table: String,
       queuedClient: QueuedIngestClient,
-      clusterUrl: String,
-      authentication: KustoAuthentication,
-      ingestionUrl: Option[String],
-      clusterAlias: String,
-      maybeIngestionBlobStorage: Option[Array[IngestionStorageParameters]],
+      staging: ContainerAndSas,
       writeOptions: WriteOptions,
       batchIdForTracing: String): List[IngestV2SubmittedOperation] = {
 
@@ -90,10 +125,7 @@ object IngestV2ParquetWriter {
     val sparkSession = data.sparkSession
     val requestId = writeOptions.requestId
 
-    // Get cached client and container on driver (this method runs on driver, not executor)
-    val kustoClient =
-      KustoClientCache.getClient(clusterUrl, authentication, ingestionUrl, clusterAlias)
-    val containerAndSas = kustoClient.getTempBlobForIngestion(maybeIngestionBlobStorage)
+    val containerAndSas = staging
     val containerUri = new URI(containerAndSas.containerUrl)
     val storageAccount = containerUri.getHost.split("\\.")(0)
     val containerName = containerUri.getPath.stripPrefix("/")

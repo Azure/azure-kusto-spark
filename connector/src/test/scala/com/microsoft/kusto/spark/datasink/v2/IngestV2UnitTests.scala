@@ -325,18 +325,7 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     props.csvMapping = null
     props.csvMappingNameReference = "mapping"
     an[IllegalArgumentException] should be thrownBy {
-      IngestV2ParquetWriter.ingestDataFrame(
-        null,
-        "db",
-        "table",
-        null,
-        "",
-        null,
-        None,
-        "",
-        None,
-        options,
-        "")
+      IngestV2ParquetWriter.ingestDataFrame(null, "db", "table", null, null, options, "")
     }
   }
 
@@ -360,6 +349,20 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       "blob.core.windows.net")
     options(key) shouldBe "sig=fake"
     shared.get(key) shouldBe before
+  }
+
+  it should "reject a staging container whose access token cannot read, list or delete" in {
+    val writeOnly = ContainerAndSas("https://account/container", "?sv=1&sp=w&sr=c&sig=fake")
+    val error = intercept[IllegalArgumentException] {
+      IngestV2ParquetWriter.requireStagingAccess(writeOnly)
+    }
+    error.getMessage should include("'rld'")
+    error.getMessage should not include ("sig=fake")
+    IngestV2ParquetWriter.missingSasPermissions("sv=1&sp=rw&sig=fake") shouldBe Seq('l', 'd')
+    Seq("?sv=1&sp=racwdl&sig=fake", "sv=1&si=policy&sig=fake", "").foreach { sas =>
+      noException should be thrownBy IngestV2ParquetWriter.requireStagingAccess(
+        ContainerAndSas("https://account/container", sas))
+    }
   }
 
   "Ingest-v2 batching" should "respect lower advertised limits for both CSV and Parquet submissions" in {
@@ -526,9 +529,63 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       cleanupDone.countDown()
       ()
     }
+    val stagingRequests = new AtomicInteger()
+    @volatile var stagingContainers: List[ContainerAndSas] = Nil
     override def getTempBlobForIngestion(
-        storage: Option[Array[IngestionStorageParameters]]): ContainerAndSas =
-      throw new IllegalStateException("intentional worker failure before upload")
+        storage: Option[Array[IngestionStorageParameters]]): ContainerAndSas = {
+      val request = stagingRequests.getAndIncrement()
+      if (stagingContainers.isEmpty) {
+        throw new IllegalStateException("intentional worker failure before upload")
+      }
+      stagingContainers(math.min(request, stagingContainers.size - 1))
+    }
+  }
+
+  "Parquet ingest-v2" should "reject a write-only staging container before creating any table" in {
+    withManagementClient { (coordinates, auth, client) =>
+      client.stagingContainers = List(
+        ContainerAndSas("https://account/container", "?sp=w&sig=fake"),
+        ContainerAndSas("https://account/container", "?sp=rwdl&sig=fake"))
+      val options = WriteOptions(
+        useIngestV2 = true,
+        ingestionFormat = IngestionFormat.Parquet,
+        kustoCustomDebugWriteOptions = KustoCustomDebugWriteOptions())
+      val error = intercept[IllegalArgumentException] {
+        KustoWriter.write(None, spark.range(1).toDF(), coordinates, auth, options, null)
+      }
+      error.getMessage should include("'rld'")
+      client.stagingRequests.get() shouldBe 1
+      client.initialized.get() shouldBe 0
+    }
+  }
+
+  it should "write to the staging container that was checked instead of fetching another" in {
+    withManagementClient { (coordinates, auth, client) =>
+      client.stagingContainers = List(ContainerAndSas("https://account/container", "?sp=w"))
+      val real = spark.range(1).toDF()
+      val data = mock(classOf[DataFrame], withSettings().mockMaker("mock-maker-subclass"))
+      when(data.queryExecution).thenReturn(real.queryExecution)
+      when(data.schema).thenReturn(real.schema)
+      when(data.sparkSession).thenReturn(spark)
+      when(data.write).thenThrow(new IllegalStateException("stopped before upload"))
+      val options = WriteOptions(
+        useIngestV2 = true,
+        ingestionFormat = IngestionFormat.Parquet,
+        kustoCustomDebugWriteOptions = KustoCustomDebugWriteOptions())
+      val error = intercept[IllegalStateException] {
+        IngestV2WriterOrchestrator.write(
+          data,
+          coordinates,
+          auth,
+          options,
+          "prepared-staging",
+          null,
+          Instant.now(),
+          Some(ContainerAndSas("https://account/container", "?sp=rwdl&sig=fake")))
+      }
+      error.getMessage shouldBe "stopped before upload"
+      client.stagingRequests.get() shouldBe 0
+    }
   }
 
   "KustoWriter ingest-v2 dispatch" should "prepare schema mappings but skip extent moves for empty writes" in {

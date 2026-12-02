@@ -8,6 +8,7 @@ import com.microsoft.kusto.spark.authentication._
 import com.microsoft.kusto.spark.common.KustoCoordinates
 import com.microsoft.kusto.spark.datasink.{IngestionFormat, WriteMode, WriteOptions}
 import com.microsoft.kusto.spark.utils.{
+  ContainerAndSas,
   KustoClientCache,
   KustoConstants => KCONST,
   KustoDataSourceUtils => KDSU
@@ -78,7 +79,8 @@ object IngestV2WriterOrchestrator {
       writeOptions: WriteOptions,
       tmpTableName: String,
       crp: ClientRequestProperties,
-      sinkStartTime: Instant): Unit = {
+      sinkStartTime: Instant,
+      parquetStaging: Option[ContainerAndSas] = None): Unit = {
 
     val transactional = writeOptions.writeMode == WriteMode.Transactional
     val database = tableCoordinates.database
@@ -149,11 +151,9 @@ object IngestV2WriterOrchestrator {
           database,
           ingestionTable,
           clientProvider.queuedClient,
-          clusterUrlForContainer,
-          authForContainer,
-          ingestUrlForContainer,
-          clusterAliasForContainer,
-          maybeStorageForContainer,
+          parquetStaging.getOrElse(
+            IngestV2ParquetWriter
+              .stagingFor(kustoClient, writeOptions.maybeIngestionBlobStorage)),
           writeOptions,
           batchIdForTracing)
 
