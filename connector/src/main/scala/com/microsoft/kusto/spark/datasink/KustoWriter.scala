@@ -513,14 +513,7 @@ object KustoWriter {
     // loaded from the Databricks/Spark runtime classpath.
     CloudInfo.retrieveCloudInfoForCluster(clientCache.ingestKcsb.getClusterUrl)
 
-    val reqRetryOpts = new RequestRetryOptions(
-      RetryPolicyType.FIXED,
-      KCONST.QueueRetryAttempts,
-      Duration.ofSeconds(KCONST.DefaultTimeoutQueueing),
-      null,
-      null,
-      null)
-    ingestClient.setQueueRequestOptions(reqRetryOpts)
+    ingestClient.setQueueRequestOptions(queueRequestOptions)
     // We force blocking here, since the driver can only complete the ingestion process
     // once all partitions are ingested into the temporary table
     ingestRowsIntoKusto(
@@ -562,6 +555,20 @@ object KustoWriter {
     val csvWriter = CountingWriter(buffer)
     BlobWriteResource(buffer, gzip, csvWriter, currentBlob, currentSas)
   }
+
+  /**
+   * Queue options for the ingest client: a single try per queue (the ingest SDK itself moves on
+   * to other queues) with a 40 second timeout to post the ingestion message. The ingest SDK uses
+   * them for the queue clients it builds after they are set.
+   */
+  private[kusto] def queueRequestOptions: RequestRetryOptions =
+    new RequestRetryOptions(
+      RetryPolicyType.FIXED,
+      KCONST.QueueRetryAttempts,
+      Duration.ofMillis(KCONST.DefaultTimeoutQueueing),
+      null,
+      null,
+      null)
 
   @throws[IOException]
   private[kusto] def ingestRows(
