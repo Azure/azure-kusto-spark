@@ -133,11 +133,17 @@ object IngestV2QueuedWriter {
   }
 
   /**
-   * Submits blobs that are already uploaded. The SDK does not retry, so a submission is resent
-   * (with the same blobs and source ids) only when the service certainly did not take it:
-   * throttling (429), service unavailable (503) or a connection that could not be opened. Other
-   * failures, including timeouts, are not resent because the service may already have queued the
-   * blobs and the REST API is not idempotent.
+   * Submits blobs that are already uploaded. The SDK does not retry, so the connector resends the
+   * submission (with the same blobs and source ids), within at most 5 attempts in total:
+   *   - when the service certainly did not take it: throttling (429), service unavailable (503)
+   *     or a connection that could not be opened;
+   *   - once, when the outcome is unknown: the request timed out, or the connection failed before
+   *     the answer was read in full (even after a success status, if the rest was cut off). The
+   *     service may already have queued the blobs, so this can duplicate data. The existing path
+   *     also resends a queue message whose post failed. Without the resend the task fails, and
+   *     Spark may rerun it (if its retry settings allow), which writes the rows again too.
+   *     Certificate failures are not resent. An answer read in full (other than 429/503 without
+   *     an operation id) is not resent, and nothing is resent once the task is cancelled.
    *
    * The operation id is required only when the operation is going to be awaited (tracking on).
    */
@@ -173,6 +179,7 @@ object IngestV2QueuedWriter {
   }
 
   private[v2] val MaxSubmitAttempts = 5
+  private[v2] val MaxUnansweredResends = 1
   private[v2] val SubmitRetryBaseMillis = 2000L
   private[v2] val SubmitRetryMaxMillis = 30000L
   private val StatusInMessage = """Status: (\d{3})""".r.unanchored
@@ -183,25 +190,47 @@ object IngestV2QueuedWriter {
       target: String,
       sleep: Long => Unit = Thread.sleep)(call: Long => T): T = {
     var attempt = 1
+    var unansweredResends = 0
     while (true) {
       val left = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
       try return call(math.max(1L, left))
       catch {
-        case e: Exception if attempt < MaxSubmitAttempts && isSafeToResubmit(e) =>
+        case e: Exception
+            if attempt < MaxSubmitAttempts && !isCancelled(e) && (isSafeToResubmit(e) ||
+              (unansweredResends < MaxUnansweredResends && isUnanswered(e))) =>
+          val unanswered = !isSafeToResubmit(e)
           val cap = math.min(SubmitRetryMaxMillis, SubmitRetryBaseMillis << (attempt - 1))
           val wait = java.util.concurrent.ThreadLocalRandom.current().nextLong(cap / 2, cap + 1)
           val remaining = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
           if (wait >= remaining) throw e
+          if (unanswered) unansweredResends += 1
           KDSU.logWarn(
             myName,
             s"Submitting blobs to '$target' failed (attempt $attempt of $MaxSubmitAttempts), " +
-              s"retrying in ${wait}ms: $e")
+              (if (unanswered)
+                 "the outcome is unknown, so the service may have taken them; resending once"
+               else "retrying") + s" in ${wait}ms: $e")
           sleep(wait)
+          if (isCancelled(e) || System.nanoTime() >= deadlineNanos) throw e
           attempt += 1
       }
     }
     throw new IllegalStateException("unreachable")
   }
+
+  private def causes(e: Throwable): List[Throwable] =
+    Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).take(10).toList
+
+  /** True when the task is being cancelled, so nothing should be resent. */
+  private[v2] def isCancelled(e: Throwable): Boolean =
+    Thread.currentThread().isInterrupted ||
+      Option(TaskContext.get()).exists(_.isInterrupted()) ||
+      causes(e).exists {
+        case _: InterruptedException | _: java.nio.channels.ClosedByInterruptException |
+            _: java.util.concurrent.CancellationException =>
+          true
+        case _ => false
+      }
 
   /**
    * True only when the service cannot have accepted the request: it was throttled or unavailable
@@ -211,14 +240,30 @@ object IngestV2QueuedWriter {
     case ie: IngestException =>
       httpStatus(ie).exists(s => s == 429 || s == 503) && !hasOperationId(ie)
     case _ =>
-      Iterator
-        .iterate[Throwable](e)(_.getCause)
-        .takeWhile(_ != null)
-        .take(10)
-        .exists {
-          case _: java.net.ConnectException | _: java.net.UnknownHostException => true
-          case _ => false
-        }
+      causes(e).exists {
+        case _: java.net.ConnectException | _: java.net.UnknownHostException => true
+        case _ => false
+      }
+  }
+
+  /**
+   * True when the outcome of the request is unknown: the SDK request timed out or the connection
+   * failed before the answer was read in full (any I/O error; the SDK reports the answers it
+   * reads as [[IngestException]]). The service may still have taken the request. The connector's
+   * own deadline (a `TimeoutException`), task cancellation and certificate failures (which will
+   * not go away) are not included.
+   */
+  private[v2] def isUnanswered(e: Throwable): Boolean = e match {
+    case _: IngestException => false
+    case _ =>
+      val chain = causes(e)
+      !isCancelled(e) && chain.exists(_.isInstanceOf[java.io.IOException]) &&
+      !chain.exists {
+        case _: java.security.cert.CertificateException |
+            _: javax.net.ssl.SSLPeerUnverifiedException =>
+          true
+        case _ => false
+      }
   }
 
   /** The SDK adds "OperationId <id>" (or "N/A") to the message of a failed queued submission. */

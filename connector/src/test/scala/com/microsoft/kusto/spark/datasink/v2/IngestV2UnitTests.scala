@@ -751,6 +751,215 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     isSafeToResubmit(new java.util.concurrent.TimeoutException()) shouldBe false
   }
 
+  it should "recognise a submit that got no answer" in {
+    import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
+    import IngestV2QueuedWriter.isUnanswered
+    isUnanswered(
+      new io.ktor.client.plugins.HttpRequestTimeoutException("https://dm", 60000L, null)) shouldBe
+      true
+    isUnanswered(
+      new java.io.IOException(
+        "HTTP/1.1 header parser received no bytes",
+        new java.io.EOFException())) shouldBe true
+    isUnanswered(new java.net.SocketTimeoutException("read")) shouldBe true
+    isUnanswered(new RuntimeException(new java.net.SocketException("Connection reset"))) shouldBe
+      true
+    // The service answered, the connector's own deadline passed, or the task was cancelled.
+    isUnanswered(
+      new IngestException("Failed. Status: 500, Body: {}", null, null, null, null)) shouldBe
+      false
+    isUnanswered(new java.util.concurrent.TimeoutException()) shouldBe false
+    isUnanswered(new IllegalStateException("bad request")) shouldBe false
+    isUnanswered(new java.io.IOException(new InterruptedException())) shouldBe false
+    isUnanswered(new java.nio.channels.ClosedByInterruptException()) shouldBe false
+  }
+
+  it should "resend a submit that got no answer only once" in {
+    import IngestV2QueuedWriter.withSubmitRetries
+    val noAnswer = new java.io.IOException("header parser received no bytes")
+    def deadline(seconds: Long) = System.nanoTime() + Duration.ofSeconds(seconds).toNanos
+
+    var calls = 0
+    withSubmitRetries(deadline(600), "t", _ => ()) { _ =>
+      calls += 1
+      if (calls == 1) throw noAnswer else "ok"
+    } shouldBe "ok"
+    calls shouldBe 2
+
+    calls = 0
+    the[java.io.IOException] thrownBy withSubmitRetries(deadline(600), "t", _ => ()) { _ =>
+      calls += 1
+      throw noAnswer
+    } shouldBe noAnswer
+    calls shouldBe 2
+
+    // Errors that cannot have been accepted are still retried after the single resend.
+    calls = 0
+    withSubmitRetries(deadline(600), "t", _ => ()) { _ =>
+      calls += 1
+      calls match {
+        case 1 => throw noAnswer
+        case 2 | 3 => throw new java.net.ConnectException("refused")
+        case _ => "ok"
+      }
+    } shouldBe "ok"
+    calls shouldBe 4
+
+    // The resend counts towards the 5 attempts.
+    calls = 0
+    the[java.io.IOException] thrownBy withSubmitRetries(deadline(600), "t", _ => ()) { _ =>
+      calls += 1
+      if (calls < IngestV2QueuedWriter.MaxSubmitAttempts) {
+        throw new java.net.ConnectException("refused")
+      }
+      throw noAnswer
+    } shouldBe noAnswer
+    calls shouldBe IngestV2QueuedWriter.MaxSubmitAttempts
+  }
+
+  it should "not resend a submit that failed on the server certificate" in {
+    import IngestV2QueuedWriter.{isSafeToResubmit, isUnanswered}
+    val untrusted = new javax.net.ssl.SSLHandshakeException("PKIX path building failed")
+    untrusted.initCause(new java.security.cert.CertificateException("unable to find valid path"))
+    val unverified = new java.io.IOException(new javax.net.ssl.SSLPeerUnverifiedException("peer"))
+    for (e <- Seq(untrusted, unverified)) {
+      isUnanswered(e) shouldBe false
+      isSafeToResubmit(e) shouldBe false
+    }
+    isUnanswered(new javax.net.ssl.SSLHandshakeException("Remote host terminated")) shouldBe true
+  }
+
+  it should "not resend once the task is cancelled or the deadline passed during the wait" in {
+    import IngestV2QueuedWriter.withSubmitRetries
+    def deadline(millis: Long) = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis)
+    val cancelled = new java.util.concurrent.CancellationException("cancelled")
+    cancelled.initCause(new java.net.ConnectException("refused"))
+
+    var calls = 0
+    a[java.util.concurrent.CancellationException] should be thrownBy
+      withSubmitRetries(deadline(600000), "t", _ => ()) { _ =>
+        calls += 1
+        throw cancelled
+      }
+    calls shouldBe 1
+
+    calls = 0
+    a[java.net.ConnectException] should be thrownBy
+      withSubmitRetries(deadline(60000), "t", _ => Thread.currentThread().interrupt()) { _ =>
+        calls += 1
+        throw new java.net.ConnectException("refused")
+      }
+    Thread.interrupted() shouldBe true
+    calls shouldBe 1
+
+    val end = deadline(3000)
+    calls = 0
+    a[java.net.ConnectException] should be thrownBy
+      withSubmitRetries(end, "t", _ => while (System.nanoTime() < end) Thread.sleep(10)) { _ =>
+        calls += 1
+        throw new java.net.ConnectException("refused")
+      }
+    calls shouldBe 1
+  }
+
+  it should "resend a real SDK submit once when the connection drops without an answer" in {
+    import com.azure.core.credential.{AccessToken, TokenCredential, TokenRequestContext}
+    import com.microsoft.azure.kusto.ingest.v2.builders.QueuedIngestClientBuilder
+    import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
+    import com.microsoft.azure.kusto.ingest.v2.common.models.IngestRequestPropertiesBuilder
+    import reactor.core.publisher.Mono
+
+    // A minimal ingestion service: each queued submission gets the next scripted answer.
+    def run(answers: String*): (Either[Throwable, String], Seq[String]) = {
+      val server = new java.net.ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress)
+      val posts = new java.util.concurrent.CopyOnWriteArrayList[String]()
+      val script = new java.util.concurrent.ConcurrentLinkedQueue[String](answers.asJava)
+      val serving = new Thread(() =>
+        try {
+          while (true) {
+            val s = server.accept()
+            try {
+              val in = new java.io.DataInputStream(s.getInputStream)
+              val sb = new java.lang.StringBuilder
+              while (!sb.toString.endsWith("\r\n\r\n")) sb.append(in.readUnsignedByte().toChar)
+              val head = sb.toString
+              val length = """(?i)content-length:\s*(\d+)""".r
+                .findFirstMatchIn(head)
+                .map(_.group(1).toInt)
+                .getOrElse(0)
+              val body = new Array[Byte](length)
+              in.readFully(body)
+              val isPost = head.startsWith("POST")
+              if (isPost) posts.add(new String(body, StandardCharsets.UTF_8))
+              val json = "{\"ingestionOperationId\":\"op1\"}"
+              def reply(status: String, b: String, declared: Int) =
+                s.getOutputStream.write(
+                  (s"HTTP/1.1 $status\r\nContent-Type: application/json\r\nConnection: close\r\n" +
+                    s"Content-Length: $declared\r\n\r\n$b").getBytes(StandardCharsets.UTF_8))
+              (if (isPost) Option(script.poll()).getOrElse("ok") else "config") match {
+                case "drop" =>
+                case "cut" => reply("200 OK", json.take(10), json.length)
+                case "500" => reply("500 Internal Server Error", "{}", 2)
+                case "config" => reply("200 OK", "{}", 2)
+                case _ => reply("200 OK", json, json.length)
+              }
+            } finally s.close()
+          }
+        } catch { case _: java.io.IOException => })
+      serving.setDaemon(true)
+      serving.start()
+      val credential = new TokenCredential {
+        override def getToken(r: TokenRequestContext) =
+          Mono.just(new AccessToken("t", OffsetDateTime.now().plusHours(1)))
+      }
+      val client = QueuedIngestClientBuilder
+        .create(s"http://127.0.0.1:${server.getLocalPort}")
+        .withAuthentication(credential)
+        .build()
+      try {
+        val result =
+          try {
+            Right(
+              IngestV2QueuedWriter
+                .submit(
+                  client,
+                  "db",
+                  "t",
+                  List("https://a.blob.core.windows.net/c/b.csv.gz"),
+                  IngestRequestPropertiesBuilder.create().build())
+                .operationId)
+          } catch { case e: Exception => Left(e) }
+        (result, posts.asScala.toList)
+      } finally {
+        client.close()
+        server.close()
+      }
+    }
+
+    val sourceId = """"sourceId"\s*:\s*"([^"]+)"""".r
+    def ids(posts: Seq[String]) = posts.flatMap(p => sourceId.findFirstMatchIn(p).map(_.group(1)))
+
+    // The JDK client reports a connection closed without an answer as "header parser received
+    // no bytes", as seen against Fabric. The resend carries the same source id.
+    val (dropped, droppedPosts) = run("drop", "ok")
+    dropped shouldBe Right("op1")
+    droppedPosts should have size 2
+    ids(droppedPosts).distinct should have size 1
+
+    // An answer that is cut off is also an unknown outcome and is resent once.
+    val (cut, cutPosts) = run("cut", "ok")
+    cut shouldBe Right("op1")
+    cutPosts should have size 2
+
+    val (twice, twicePosts) = run("drop", "drop", "ok")
+    twice.left.toOption.get shouldBe a[java.io.IOException]
+    twicePosts should have size 2
+
+    val (failed, failedPosts) = run("500")
+    failed.left.toOption.get shouldBe an[IngestException]
+    failedPosts should have size 1
+  }
+
   it should "retry within one deadline and a bounded number of attempts" in {
     import IngestV2QueuedWriter.{withSubmitRetries, MaxSubmitAttempts}
     val retryable = new java.net.ConnectException("refused")

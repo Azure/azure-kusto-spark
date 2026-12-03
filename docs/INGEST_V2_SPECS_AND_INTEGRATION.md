@@ -66,9 +66,16 @@ exactly as in the existing path. Only the "upload and ingest" step changes.
      This matches the existing path.
    - Blobs are submitted with `/v1/rest/ingestion/queued` in groups of at most `maxBlobsPerBatch`
      (capped at 20, the service limit per request).
-   - A submit is retried (up to 5 attempts, jittered backoff, one 10-minute deadline) only when
-     it cannot have been accepted: HTTP 429/503 without an operation id, or a connection failure.
-     Other errors fail the task, because the queued API is not idempotent.
+   - A submit is retried (up to 5 attempts, jittered backoff, one 10-minute deadline) when it
+     cannot have been accepted: HTTP 429/503 without an operation id, or a connection failure.
+     Within those 5 attempts, a submit whose outcome is unknown (the request timed out, or the
+     connection failed before the answer was read in full, even after a success status) is
+     resent once with the same blobs and source ids. The service may already have taken it, so
+     this can duplicate data; the existing path also resends a queue message whose post failed,
+     and without the resend the task fails and Spark may rerun it, if its retry settings allow.
+     Other errors, including certificate failures and any other answer read in full from the
+     service, fail the task, because the queued API is not idempotent. Nothing is resent once
+     the task is cancelled.
 3. **Parquet (OneLake only).** Spark writes the DataFrame over `abfss` into a new folder
    `spark-ingest-v2/<requestId>/<uuid>` under the lake folder, then the files are submitted in
    groups. The shared Spark/Hadoop configuration is not changed.
