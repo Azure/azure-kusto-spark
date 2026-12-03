@@ -15,7 +15,7 @@ Tags are created as `v4.2_{version}` (Spark 4.2 / master), `v4.0_{version}` (Spa
 - None
 
 ### Fixed
-- None
+- Fixed the configured per-attempt timeout for posting ingestion messages to the queue: 40 seconds, as intended, instead of about 11 hours (the value in milliseconds was read as seconds).
 
 ## [7.1.7] - 2026-11-20
 
