@@ -21,6 +21,15 @@ import java.time.format.DateTimeFormatter
 import java.util.TimeZone
 import java.util.zip.GZIPOutputStream
 
+private object IngestV2CancellationProbe {
+  final class State {
+    val started = new java.util.concurrent.CountDownLatch(1)
+    val release = new java.util.concurrent.CountDownLatch(1)
+    val finished = new java.util.concurrent.CountDownLatch(1)
+  }
+  val states = new java.util.concurrent.ConcurrentHashMap[String, State]()
+}
+
 class WriterTests extends AnyFlatSpec with Matchers {
 
   val objectMapper = new ObjectMapper
@@ -32,6 +41,206 @@ class WriterTests extends AnyFlatSpec with Matchers {
     .setAppName("SimpleKustoDataSink")
     .setMaster("local[*]")
   val sparkSession: SparkSession = SparkSession.builder().config(sparkConf).getOrCreate()
+
+  "Ingest-v2 finalization" should "honor driver and executor placement without shipping the driver client" in {
+    val context = sparkSession.sparkContext
+    val driverOnly = new Object()
+    val workers = context.longAccumulator
+    var driverCalls = 0
+    val driver = () => {
+      require(org.apache.spark.TaskContext.get() == null)
+      driverOnly.toString
+      driverCalls += 1
+    }
+    val executor = () => {
+      require(org.apache.spark.TaskContext.get() != null)
+      workers.add(1)
+    }
+    val previous = context.getLocalProperty("spark.job.description")
+    try {
+      context.setJobDescription("caller description")
+      datasink.v2.IngestV2WriterOrchestrator.runFinalizationStep(
+        context,
+        pollingOnDriver = true,
+        "Polling on ingestion results")(driver, executor)
+      driverCalls shouldBe 1
+      workers.value shouldBe 0L
+      datasink.v2.IngestV2WriterOrchestrator.runFinalizationStep(
+        context,
+        pollingOnDriver = false,
+        "Moving extents to target table")(driver, executor)
+      driverCalls shouldBe 1
+      workers.value shouldBe 1L
+      context.getLocalProperty("spark.job.description") shouldBe "caller description"
+    } finally context.setJobDescription(previous)
+  }
+
+  it should "preserve caller Spark properties for background writes and finalization jobs" in {
+    import scala.concurrent.{Await, Future}
+    import scala.concurrent.duration._
+    import scala.concurrent.ExecutionContext.Implicits.global
+    Await.result(Future(Thread.currentThread().getName), 5.seconds)
+    val context = sparkSession.sparkContext
+    val group = s"v2-parity-${java.util.UUID.randomUUID()}"
+    val customKey = "kusto.parity.caller"
+    val keys =
+      Seq("spark.jobGroup.id", "spark.scheduler.pool", "spark.job.description", customKey)
+    val saved = keys.map(key => key -> context.getLocalProperty(key))
+    val observed = new java.util.concurrent.ConcurrentLinkedQueue[Seq[String]]()
+    val jobs = new java.util.concurrent.CountDownLatch(3)
+    val listener = new org.apache.spark.scheduler.SparkListener {
+      override def onJobStart(event: org.apache.spark.scheduler.SparkListenerJobStart): Unit = {
+        if (group == event.properties.getProperty("spark.jobGroup.id")) {
+          observed.add(keys.map(event.properties.getProperty))
+          jobs.countDown()
+        }
+      }
+    }
+    context.addSparkListener(listener)
+    try {
+      context.setLocalProperty("spark.jobGroup.id", group)
+      context.setLocalProperty("spark.scheduler.pool", "parity-pool")
+      context.setJobDescription("caller description")
+      context.setLocalProperty(customKey, "caller value")
+      val loader = Thread.currentThread().getContextClassLoader
+      Await.result(
+        datasink.v2.IngestV2Async.submit("write") {
+          require(Thread.currentThread().getContextClassLoader eq loader)
+          context.parallelize(Seq(1), 1).count()
+          context.setLocalProperty(customKey, "child value")
+        },
+        10.seconds)
+      Await.result(
+        datasink.v2.IngestV2Async.submit("finalize") {
+          for (description <- Seq(
+              "Polling on ingestion results",
+              "Moving extents to target table")) {
+            datasink.v2.IngestV2WriterOrchestrator
+              .runFinalizationStep(context, pollingOnDriver = false, description)(
+                () => throw new IllegalStateException("driver action must not run"),
+                () => ())
+          }
+        },
+        10.seconds)
+      jobs.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+      import scala.jdk.CollectionConverters._
+      observed.asScala.map(_.take(2)).toList shouldBe
+        List.fill(3)(Seq(group, "parity-pool"))
+      observed.asScala.map(_.last).toList shouldBe List.fill(3)("caller value")
+      keys.map(context.getLocalProperty) shouldBe
+        Seq(group, "parity-pool", "caller description", "caller value")
+    } finally {
+      context.removeSparkListener(listener)
+      saved.foreach { case (key, value) => context.setLocalProperty(key, value) }
+    }
+  }
+
+  it should "not retry canceled polling or drop staging while a canceled move is still running" in {
+    import scala.concurrent.Await
+    import scala.concurrent.duration._
+    import datasink.v2.IngestV2WriterOrchestrator._
+    val context = sparkSession.sparkContext
+    val keys = Seq("spark.jobGroup.id", "spark.job.description", "spark.job.interruptOnCancel")
+    val saved = keys.map(key => key -> context.getLocalProperty(key))
+    try {
+      for (commit <- Seq(false, true)) {
+        val group = s"v2-cancel-${java.util.UUID.randomUUID()}"
+        val state = new IngestV2CancellationProbe.State
+        val cleanupCalls = new java.util.concurrent.atomic.AtomicInteger()
+        IngestV2CancellationProbe.states.put(group, state)
+        context.setJobGroup(group, "cancel finalization", interruptOnCancel = false)
+        val worker = () => {
+          val pending = IngestV2CancellationProbe.states.get(group)
+          pending.started.countDown()
+          try {
+            require(pending.release.await(30, java.util.concurrent.TimeUnit.SECONDS))
+          } finally pending.finished.countDown()
+        }
+        val result = datasink.v2.IngestV2Async.submit("cancellation-test") {
+          withFinalizationCleanup {
+            runFinalizationStep(
+              context,
+              pollingOnDriver = false,
+              "cancel finalization",
+              uncertainCommit = commit)(
+              () => throw new IllegalStateException("driver action must not run"),
+              worker)
+          } { _ => cleanupCalls.incrementAndGet(); () }
+        }
+        try {
+          state.started.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+          context.cancelJobGroup(group)
+          val error = intercept[Exception](Await.result(result, 10.seconds))
+          permitsFallback(error) shouldBe false
+          permitsFallback(new RuntimeException("wrapped cancellation", error)) shouldBe false
+          state.finished.getCount shouldBe 1L
+          cleanupCalls.get() shouldBe (if (commit) 0 else 1)
+          if (commit) error.getMessage should include("Do not retry")
+        } finally {
+          state.release.countDown()
+          state.finished.await(10, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+          Await.ready(result, 10.seconds)
+          IngestV2CancellationProbe.states.remove(group)
+        }
+      }
+    } finally saved.foreach { case (key, value) => context.setLocalProperty(key, value) }
+  }
+
+  it should "preserve staging when a driver-side move outcome is unknown" in {
+    import datasink.v2.IngestV2WriterOrchestrator._
+    val context = sparkSession.sparkContext
+    for (commit <- Seq(false, true)) {
+      val cleanupCalls = new java.util.concurrent.atomic.AtomicInteger()
+      val error = intercept[Exception] {
+        withFinalizationCleanup {
+          runFinalizationStep(
+            context,
+            pollingOnDriver = true,
+            "driver move",
+            uncertainCommit = commit)(
+            () => throw new java.util.concurrent.TimeoutException("move status unknown"),
+            () => throw new IllegalStateException("executor action must not run"))
+        } { _ => cleanupCalls.incrementAndGet(); () }
+      }
+      cleanupCalls.get() shouldBe (if (commit) 0 else 1)
+      permitsFallback(error) shouldBe !commit
+      if (commit) error.getMessage should include("Do not retry")
+      else error.getMessage shouldBe "move status unknown"
+    }
+  }
+
+  it should "drop staging when protecting it from merge fails, and keep it when the move fails" in {
+    import datasink.v2.IngestV2WriterOrchestrator._
+    val context = sparkSession.sparkContext
+    def fail(message: String): () => Unit = () => throw new IllegalStateException(message)
+    for (onDriver <- Seq(true, false)) {
+      val cleanupCalls = new java.util.concurrent.atomic.AtomicInteger()
+      val protectError = intercept[Exception] {
+        withFinalizationCleanup {
+          protectAndMoveExtents(context, onDriver)(
+            fail("alter failed"),
+            fail("alter failed"),
+            fail("move must not run"),
+            fail("move must not run"))
+        } { _ => cleanupCalls.incrementAndGet(); () }
+      }
+      protectError shouldNot be(an[UncertainCommitException])
+      protectError.getMessage should include("alter failed")
+      cleanupCalls.get() shouldBe 1
+
+      val moveError = intercept[UncertainCommitException] {
+        withFinalizationCleanup {
+          protectAndMoveExtents(context, onDriver)(
+            () => (),
+            () => (),
+            fail("move failed"),
+            fail("move failed"))
+        } { _ => cleanupCalls.incrementAndGet(); () }
+      }
+      moveError.getMessage should include("Do not retry")
+      cleanupCalls.get() shouldBe 1
+    }
+  }
 
   def getDF(isNestedSchema: Boolean): DataFrame = {
     val customSchema =

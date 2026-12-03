@@ -566,6 +566,31 @@ object KustoDataSourceUtils {
       addSourceLocationTransform,
       maybeSparkIngestionProperties)
 
+    val enableIngestV2 = parameters
+      .getOrElse(KustoDebugOptions.KUSTO_ENABLE_INGEST_V2, "false")
+      .trim
+      .toBoolean
+
+    val storageTokenProviderClasspath =
+      parameters.getOrElse(KustoSinkOptions.KUSTO_STORAGE_TOKEN_PROVIDER_CLASSPATH, "").trim
+    val storageTokenProvider: Option[StorageTokenProvider] =
+      if (enableIngestV2 && writeMode != WriteMode.KustoStreaming && storageTokenProviderClasspath.nonEmpty) {
+        Some(
+          new com.microsoft.kusto.spark.datasink.v2.LazyStorageTokenProvider(
+            storageTokenProviderClasspath,
+            parameters))
+      } else {
+        None
+      }
+
+    val ingestionFormat = parameters
+      .getOrElse(KustoSinkOptions.KUSTO_INGESTION_FORMAT, "csv")
+      .trim
+      .toLowerCase match {
+      case "parquet" => IngestionFormat.Parquet
+      case _ => IngestionFormat.CSV
+    }
+
     val writeOptions = WriteOptions(
       pollingOnDriver,
       tableCreation,
@@ -582,7 +607,10 @@ object KustoDataSourceUtils {
       userTempTableName,
       streamIngestMaxSize,
       maybeIngestionStorageParameters,
-      kustoCustomDebugOptions)
+      kustoCustomDebugOptions,
+      enableIngestV2,
+      ingestionFormat,
+      storageTokenProvider)
 
     if (sourceParameters.kustoCoordinates.table.isEmpty) {
       throw new InvalidParameterException(
