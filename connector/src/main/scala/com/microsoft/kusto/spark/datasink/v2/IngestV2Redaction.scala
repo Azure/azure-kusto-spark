@@ -14,8 +14,10 @@ private[kusto] object IngestV2Redaction {
   val Redacted = "<redacted>"
   private val MaxDepth = 16
 
-  // The query string of an http(s) URL; stops at whitespace, quotes and backslashes (JSON escapes).
-  private val UrlQuery = """(?i)(https?://[^\s?#"'<>\\]+)\?[^\s#"'<>\\]*""".r
+  // The query string of an http(s) URL, also inside JSON text where "/" may be written "\/" and
+  // any character as a backslash-u escape. It ends at whitespace, quotes or another backslash escape.
+  private val UrlQuery =
+    """(?i)(https?:\\?/\\?/(?:\\/|[^\s?#"'<>\\])+)\?(?:\\u[0-9a-f]{4}|\\/|[^\s#"'<>\\])*""".r
   // A signature outside a recognisable URL, also URL-encoded ("sig%3D"), JSON-escaped
   // ("sig\u003d") or after "\u0026". The value may itself hold JSON escapes; it ends at "&",
   // an escaped "&" or a character that cannot be part of it.

@@ -1217,14 +1217,13 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
   }
 
   "IngestV2Redaction" should "remove SAS tokens from text" in {
-    import IngestV2Redaction.redact
+    import IngestV2Redaction.{redact, Redacted}
     redact(s"PUT $storage failed") shouldBe
       "PUT https://acct.blob.core.windows.net/c1?<redacted> failed"
     redact("upload: sv=1&sig=abc&se=2") shouldBe "upload: sv=1&sig=<redacted>&se=2"
     redact("x?sv%3D1%26sig%3Dabc") shouldBe "x?sv%3D1%26sig%3D<redacted>"
     val amp = "\\" + "u0026" // a JSON-escaped '&', as in a quoted response body
-    redact(s"https://a.b/c?sv=1${amp}sig=abc") shouldBe
-      s"https://a.b/c?<redacted>${amp}sig=<redacted>"
+    redact(s"https://a.b/c?sv=1${amp}sig=abc") shouldBe "https://a.b/c?<redacted>"
     val eq = "\\" + "u003d" // a JSON-escaped '='
     redact(s"https:\\/\\/a.b\\/c?sv=1${amp}SIG${eq}abc") should not include "abc"
     val plus = "\\" + "u002B"
@@ -1232,6 +1231,12 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     val escaped = redact(s"sig${eq}ab${plus}cd${escAmp}se=2030")
     escaped should not include "cd"
     escaped should endWith(s"${escAmp}se=2030")
+    val slash = "\\/"
+    val url = redact(
+      s"""{"u":"https:$slash${slash}a.b${slash}c?sv=1${escAmp}sig=ab${slash}cd${escAmp}se=1"}""")
+    url should not include "cd"
+    url should not include "se=1"
+    url should include(s"${slash}c?$Redacted")
     redact("Status: 403, OperationId op-1, design=kept") shouldBe
       "Status: 403, OperationId op-1, design=kept"
     redact(null) shouldBe null
