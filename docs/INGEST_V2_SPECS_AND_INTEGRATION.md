@@ -13,7 +13,7 @@ The path is **off by default**. Open-source users keep the existing ingestion pa
 |---|---|---|
 | `enableIngestV2` (hidden) | `false` | Allows the write to use ingest-v2 when the service asks for it. Set by the Fabric connector wrapper, the same way the read side sets `enableExportStorageApi`. |
 | `storageTokenProviderClasspath` | none | Class implementing `com.microsoft.kusto.spark.datasink.StorageTokenProvider`. It returns the token used to upload CSV files to OneLake. Loaded only when `enableIngestV2` is `true`. It needs a constructor that takes the options map, like `tokenProviderClasspath`. |
-| `ingestionFormat` | `CSV` | `CSV` or `Parquet`. Parquet is only used with OneLake lake folders (see 5). |
+| `ingestionFormat` | `CSV` | `CSV` or `Parquet` (any case). Parquet is only used with OneLake lake folders (see 5). When ingest-v2 may be used, any other value is rejected, and `Parquet` requires the `timeZone` option to be UTC because Parquet stores timestamps in UTC. |
 
 ## 2. Which path a write takes
 
@@ -57,7 +57,10 @@ exactly as in the existing path. Only the "upload and ingest" step changes.
 1. **Upload targets.** Chosen like the SDKs: only lake folders -> OneLake; only containers ->
    storage; both -> `preferredUploadMethod` decides (`Lake` -> OneLake, anything else -> storage).
 2. **CSV.** Each Spark partition writes gzipped CSV blobs with the existing serializer.
-   - Storage containers: written with the container SAS returned by the service.
+   - Storage containers: written with the container SAS returned by the service. Each new blob
+     takes the container from the current (cached) configuration, so a SAS renewed by the service
+     is picked up during long writes. A SAS that expires within 30 minutes is renewed first; if no
+     newer one can be read, the task fails instead of starting a blob it may not finish.
    - OneLake: the lake folder URL is split like the .NET `LakeFolder` (`.dfs.` -> `.blob.`, first
      path segment is the container) and written with the token from `StorageTokenProvider`,
      in 4 MiB blocks with 4 parallel block uploads per blob.
@@ -65,20 +68,22 @@ exactly as in the existing path. Only the "upload and ingest" step changes.
      batching skipped, unless `disableFlushImmediately` is set; the last blob is batched normally.
      This matches the existing path.
    - Blobs are submitted with `/v1/rest/ingestion/queued` in groups of at most `maxBlobsPerBatch`
-     (capped at 20, the service limit per request).
+     (capped at 20, the service limit per request). The limit is read again before each submit,
+     so a limit lowered by the service during the write is respected.
    - A submit is retried (up to 5 attempts, jittered backoff, one 10-minute deadline) when it
      cannot have been accepted: HTTP 429/503 without an operation id, or a connection failure.
      Within those 5 attempts, a submit whose outcome is unknown (the request timed out, or the
      connection failed before the answer was read in full, even after a success status) is
      resent once with the same blobs and source ids. The service may already have taken it, so
-     this can duplicate data; the existing path also resends a queue message whose post failed,
+     this can duplicate data (reusing the source ids does not make the service skip duplicates); the existing path also resends a queue message whose post failed,
      and without the resend the task fails and Spark may rerun it, if its retry settings allow.
      Other errors, including certificate failures and any other answer read in full from the
      service, fail the task, because the queued API is not idempotent. Nothing is resent once
      the task is cancelled.
 3. **Parquet (OneLake only).** Spark writes the DataFrame over `abfss` into a new folder
    `spark-ingest-v2/<requestId>/<uuid>` under the lake folder, then the files are submitted in
-   groups. The shared Spark/Hadoop configuration is not changed.
+   groups. The shared Spark/Hadoop configuration is not changed. Timestamps are written as UTC
+   instants, so Parquet requires `timeZone` to be UTC (CSV writes them in `timeZone`).
 4. **Ingestion properties.** `skipBatching`, drop-by/ingest-by/additional tags,
    `ingestIfNotExists`, `creationTime`, the mapping reference and the inline mapping are sent.
    Tracking is turned on only for transactional writes, which need the status; queued writes
@@ -100,7 +105,9 @@ exactly as in the existing path. Only the "upload and ingest" step changes.
    moved yet, so the write fails and the staging table is dropped, like the existing path. If the
    move job fails or is canceled after it was started, the staging table is kept and the error
    says the commit is uncertain.
-   Cleanup failures are logged and never replace the original error.
+   Cleanup failures are logged and never replace the original error. A staging table the user
+   named (`tempTableName`) is kept after a failed write, like the existing path. Once the data
+   has been moved, failing to drop the staging table is only logged and the write succeeds.
 7. **Async mode** (`isAsync`) runs the same steps in the background, without the synchronous
    `timeout` on the finish, and only logs errors. Background work inherits the caller's Spark job
    group, scheduler pool, local properties and context class loader.
@@ -134,9 +141,14 @@ too, the ingest-v2 error is attached to it as a suppressed exception.
 - **`ingestIfNotExists`** is cleared before the "already ingested" check on both paths
   (`KustoWriter.getSparkIngestionProperties`), so it never skips. This path keeps that
   behaviour; the fix for both paths is in #526.
-- **SDK logging.** `kusto-ingest-v2` 0.0.1-beta logs the full ingestion configuration, including
-  container URLs with SAS, at DEBUG (`ConfigurationClient`). Do not enable DEBUG for
-  `com.microsoft.azure.kusto.ingest.v2` until the SDK redacts it.
+- **SAS tokens are never logged by the connector.** Container URLs are removed from its log
+  lines and error messages (`IngestV2Redaction`), errors from Spark tasks are cleaned before they
+  reach Spark, and the storage library's own request logging is turned off for uploads (both
+  paths). `kusto-ingest-v2` 0.0.1-beta itself still logs the configuration (with SAS) at DEBUG
+  and quotes response bodies in some errors; the fix is in azure-kusto-java and needs a new SDK
+  release. In the shaded connector jar the SDK's logs currently go nowhere (its SLF4J finds no
+  logger), but that is accidental: do not enable DEBUG for `com.microsoft.azure.kusto.ingest.v2`
+  until the SDK is updated.
 - **Token audience.** The SDK asks for `<dm url>/.default`. The connector follows the .NET
   `Kusto.Ingest.V2` client (`IngestHttpClient.AuthenticateAsync`) instead:
   - the ingestion endpoint must be a trusted Kusto endpoint (same check as the V1 path);
@@ -144,7 +156,9 @@ too, the ingest-v2 error is attached to it as a suppressed exception.
     `<KustoServiceResourceId>/.default` from `/v1/rest/auth/metadata`, with no MFA rewrite;
   - if that endpoint answers with an error status or no AAD details, the public default
     `https://kusto.kusto.windows.net` is used; if it cannot be reached, the write fails;
-  - user tokens and token providers are used as given, so they must already be for that resource.
+  - user tokens and token providers are used as given, so they must already be for that resource;
+  - application, certificate and Key Vault credentials sign in at the login endpoint published by
+    the same metadata (public cloud default if none), so sovereign clouds work as on the V1 path.
 - **Private Link headers.** No extra S2S actor header is sent; the SDK makes it optional.
   Confirm with the service team that this is enough in every Private Link setup.
 

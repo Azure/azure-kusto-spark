@@ -46,7 +46,9 @@ object IngestV2ConfigurationProvider {
   private final case class CachedEntry(
       value: Option[Loaded],
       error: Option[Throwable],
-      refreshAtNanos: Long)
+      refreshAtNanos: Long,
+      attemptedAtNanos: Long = System.nanoTime(),
+      lastRefreshFailed: Boolean = false)
 
   private final class Entry(key: CacheKey) {
     var cached: CachedEntry = _
@@ -107,18 +109,22 @@ object IngestV2ConfigurationProvider {
         KDSU.logInfo(myName, s"Ingestion configuration: ${loaded.config}")
         Success(loaded)
       case (Failure(e), Some(previous)) =>
-        entry.cached = CachedEntry(Some(previous), None, deadline(StaleRetryInterval))
+        entry.cached = CachedEntry(
+          Some(previous),
+          None,
+          deadline(StaleRetryInterval),
+          lastRefreshFailed = true)
         KDSU.logWarn(
           myName,
           s"Could not refresh the ingestion configuration, using the last one " +
-            s"read: ${e.getClass.getSimpleName}: ${e.getMessage}")
+            s"read: ${IngestV2Redaction.describe(e)}")
         Success(previous)
       case (Failure(e), None) =>
-        entry.cached = CachedEntry(None, Some(e), deadline(FailureCacheTtl))
+        entry.cached =
+          CachedEntry(None, Some(e), deadline(FailureCacheTtl), lastRefreshFailed = true)
         KDSU.logWarn(
           myName,
-          s"Could not read the ingestion configuration: " +
-            s"${e.getClass.getSimpleName}: ${e.getMessage}")
+          s"Could not read the ingestion configuration: ${IngestV2Redaction.describe(e)}")
         Failure(e)
     }
   }
@@ -205,6 +211,31 @@ object IngestV2ConfigurationProvider {
     }
   }
 
+  /**
+   * Makes the next read ask the service again, unless the service was already asked after
+   * `observedAtNanos` (so tasks that saw the same expiring answer trigger only one request).
+   * After a failed refresh, the service is asked again only once its retry interval has passed.
+   */
+  private[v2] def expire(
+      dmUrl: String,
+      authentication: KustoAuthentication,
+      observedAtNanos: Long): Unit =
+    entries.use(CacheKey(dmUrl, new IngestV2CredentialKey(authentication))) { entry =>
+      entry.synchronized {
+        Option(entry.cached)
+          .filter(c => !c.lastRefreshFailed && c.attemptedAtNanos - observedAtNanos < 0)
+          .foreach { c =>
+            entry.cached = c.copy(refreshAtNanos = System.nanoTime())
+          }
+      }
+    }
+
+  /** Whether a read would be answered from the cache (tests). */
+  private[v2] def isCached(dmUrl: String, authentication: KustoAuthentication): Boolean =
+    entries.use(CacheKey(dmUrl, new IngestV2CredentialKey(authentication))) { entry =>
+      entry.synchronized(fresh(entry.cached).isDefined)
+    }
+
   /** Clears the cache (tests). */
   def clearCache(): Unit = entries.clear()
 
@@ -240,4 +271,26 @@ private[v2] final class IngestV2ConfigurationCache(
       IngestV2ConfigurationProvider.getResponse(dmUrl, authentication).get)
 
   override def close(): Unit = {}
+}
+
+/** Where writers read the current ingestion configuration while a write runs. */
+private[v2] trait IngestionConfigSource extends Serializable {
+  def current(): Option[IngestionConfig]
+
+  /** A newer configuration, unless one was already read after `observedAtNanos`. */
+  def renew(observedAtNanos: Long): Option[IngestionConfig]
+}
+
+/** Reads through [[IngestV2ConfigurationProvider]], which caches it once per JVM. */
+private[v2] final class CachedIngestionConfigSource(
+    dmUrl: String,
+    authentication: KustoAuthentication)
+    extends IngestionConfigSource {
+  override def current(): Option[IngestionConfig] =
+    IngestV2ConfigurationProvider.getConfiguration(dmUrl, authentication).toOption
+
+  override def renew(observedAtNanos: Long): Option[IngestionConfig] = {
+    IngestV2ConfigurationProvider.expire(dmUrl, authentication, observedAtNanos)
+    current()
+  }
 }

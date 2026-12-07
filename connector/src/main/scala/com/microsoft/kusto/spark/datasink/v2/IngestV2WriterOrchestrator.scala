@@ -103,7 +103,7 @@ object IngestV2WriterOrchestrator {
       Left("ensureNoDuplicatedBlobs is set")
     } else {
       Try(config.selectUploadTargets()) match {
-        case Failure(e) => Left(e.getMessage)
+        case Failure(e) => Left(IngestV2Redaction.redact(e.getMessage))
         case Success(targets) =>
           val format = effectiveFormat(writeOptions.ingestionFormat, targets)
           val generatesCsvMapping =
@@ -139,7 +139,9 @@ object IngestV2WriterOrchestrator {
                       ())
                 } match {
                   case Failure(e: IngestV2CacheTimeoutException) => throw e
-                  case Failure(e) => Left(s"could not create the ingest-v2 client: $e")
+                  case Failure(e) =>
+                    Left(
+                      s"could not create the ingest-v2 client: ${IngestV2Redaction.describe(e)}")
                   case Success(_) => Right(Plan(dm, config, targets, format, authentication))
                 }
             }
@@ -183,20 +185,25 @@ object IngestV2WriterOrchestrator {
       requested
     }
 
+  /**
+   * Parquet columns are matched by name, CSV columns by position. When Parquet was asked for but
+   * the data is written as CSV (the plan chose CSV, the existing path is used, or ingest-v2 fell
+   * back at run time), the DataFrame columns must be in the table's order.
+   */
   private[kusto] def validateCsvFallback(
       options: WriteOptions,
       selected: Option[IngestionFormat],
       sourceSchema: StructType,
       targetSchema: Array[JsonNode],
       runtimeFallback: Boolean = false): Unit = {
+    def blank(value: String) = Option(value).forall(_.trim.isEmpty)
     val identityMapping =
       options.adjustSchema == SchemaAdjustmentMode.NoAdjustment &&
         !options.kustoCustomDebugWriteOptions.addSourceLocationTransform &&
         options.maybeSparkIngestionProperties.forall { properties =>
-          Option(properties.csvMapping).forall(_.isEmpty) &&
-          Option(properties.csvMappingNameReference).forall(_.isEmpty)
+          blank(properties.csvMapping) && blank(properties.csvMappingNameReference)
         }
-    val changesBinding = selected.contains(IngestionFormat.CSV) || runtimeFallback
+    val changesBinding = !selected.contains(IngestionFormat.Parquet) || runtimeFallback
     if (options.enableIngestV2 && options.writeMode != WriteMode.KustoStreaming &&
       options.ingestionFormat == IngestionFormat.Parquet &&
       changesBinding && identityMapping && targetSchema.nonEmpty) {
@@ -272,13 +279,14 @@ object IngestV2WriterOrchestrator {
       // The finalizer may still be moving extents. It owns cleanup; a retry could duplicate data.
       case e: FinalizationTimeoutException => throw e
       case e: UncertainCommitException => throw e
-      case NonFatal(e) =>
+      case NonFatal(raw) =>
+        val e = IngestV2Redaction.sanitize(raw)
         if (ownsStagingTable && !commitStarted) {
           dropStagingTable(ctx)
         }
         val safeToRetry =
           !commitStarted && (!dataMayBeSubmitted || ownsStagingTable) &&
-            permitsFallback(e)
+            permitsFallback(raw)
         if (allowFallback && safeToRetry) {
           throw new IngestV2FallbackException(
             s"ingest-v2 write failed before any data could reach '${ctx.coordinates.table.get}': $e",
@@ -371,7 +379,10 @@ object IngestV2WriterOrchestrator {
       val previous = sparkContext.getLocalProperty("spark.job.description")
       try {
         sparkContext.setJobDescription(description)
-        guarded(sparkContext.parallelize(Seq(1), numSlices = 1).foreachPartition(_ => executor()))
+        guarded(
+          sparkContext
+            .parallelize(Seq(1), numSlices = 1)
+            .foreachPartition(_ => IngestV2Redaction.sanitizingErrors(executor())))
       } finally sparkContext.setJobDescription(previous)
     }
   }
@@ -400,6 +411,7 @@ object IngestV2WriterOrchestrator {
     val database = ctx.coordinates.database
     val transactional = options.writeMode == WriteMode.Transactional
     val table = if (transactional) ctx.tmpTableName else ctx.coordinates.table.get
+    IngestV2TestHooks.lastWrite = Some((plan.format, plan.targets.isLake))
 
     if (plan.format == IngestionFormat.Parquet) {
       val operations = IngestV2ClientCache.withClient(
@@ -416,7 +428,8 @@ object IngestV2WriterOrchestrator {
           plan.config.maxBlobsPerBatch,
           plan.config.maxDataSizeBytes,
           options,
-          markSubmitted)
+          markSubmitted,
+          new CachedIngestionConfigSource(plan.dmUrl, plan.authentication))
       }
       Submitted(if (transactional) operations else Nil, operations.size.toLong)
     } else {
@@ -434,22 +447,25 @@ object IngestV2WriterOrchestrator {
       markSubmitted()
       rdd.foreachPartition { rows: Iterator[InternalRow] =>
         if (rows.hasNext) {
-          val operations = IngestV2ClientCache.withClient(
-            dmUrl,
-            authentication,
-            ConnectorVersion,
-            options.timeout) { client =>
-            IngestV2QueuedWriter.ingestPartition(
-              rows,
-              schema,
-              database,
-              table,
-              client,
-              targets,
-              maxBlobsPerBatch,
-              maxBlobSize,
-              options,
-              batchId)
+          val operations = IngestV2Redaction.sanitizingErrors {
+            IngestV2ClientCache.withClient(
+              dmUrl,
+              authentication,
+              ConnectorVersion,
+              options.timeout) { client =>
+              IngestV2QueuedWriter.ingestPartition(
+                rows,
+                schema,
+                database,
+                table,
+                client,
+                targets,
+                maxBlobsPerBatch,
+                maxBlobSize,
+                options,
+                batchId,
+                new CachedIngestionConfigSource(dmUrl, authentication))
+            }
           }
           submittedCount.add(operations.size.toLong)
           if (transactional) operations.foreach(results.add)
@@ -550,18 +566,15 @@ object IngestV2WriterOrchestrator {
             s"requestId: ${options.requestId} ${ctx.batchIdIfExists}")
       }
     } { completed =>
-      if (completed) {
-        ctx.kustoClient.cleanupIngestionByProducts(
-          coordinates.database,
-          ctx.tmpTableName,
-          ctx.crp)
-      } else {
-        dropStagingTable(ctx)
-      }
+      // The data is already in the table once the write completed, so failing to drop the
+      // (now empty) staging table must not fail the write. After a failure, a staging table the
+      // user named is kept, as on the existing path.
+      if (completed) dropStagingTable(ctx, afterFailure = false)
+      else if (options.userTempTableName.isEmpty) dropStagingTable(ctx)
     }
   }
 
-  private def dropStagingTable(ctx: WriteContext): Unit =
+  private def dropStagingTable(ctx: WriteContext, afterFailure: Boolean = true): Unit =
     try
       ctx.kustoClient.cleanupIngestionByProducts(
         ctx.coordinates.database,
@@ -569,9 +582,10 @@ object IngestV2WriterOrchestrator {
         ctx.crp)
     catch {
       case NonFatal(e) =>
+        val when = if (afterFailure) "after a failed write" else "after the write completed"
         KDSU.logWarn(
           myName,
-          s"Could not drop the staging table '${ctx.tmpTableName}' after a failed write; it is " +
-            s"removed automatically by its retention policy: $e")
+          s"Could not drop the staging table '${ctx.tmpTableName}' $when; it is removed " +
+            s"automatically by its retention policy: ${IngestV2Redaction.describe(e)}")
     }
 }

@@ -69,7 +69,8 @@ object IngestV2Authentication {
    *   that this endpoint is trusted, and credentials that ask Entra ID for a token request the
    *   Kusto resource published by the endpoint (see [[IngestV2Audience]]) instead of the scope
    *   "dmUrl/.default" that the ingest-v2 SDK asks for. Tokens supplied by the user (raw token or
-   *   callback) are passed through as they are and must already be for that resource.
+   *   callback) are passed through as they are and must already be for that resource. Service
+   *   principals sign in at the login endpoint the endpoint publishes, so sovereign clouds work.
    */
   def createTokenCredential(
       authentication: KustoAuthentication,
@@ -85,6 +86,7 @@ object IngestV2Authentication {
             .clientId(app.ID)
             .clientSecret(app.password)
             .tenantId(app.authority)
+            .authorityHost(IngestV2Audience.authorityHost(dmUrl))
             .build(),
           dmUrl)
 
@@ -94,6 +96,7 @@ object IngestV2Authentication {
             .clientId(app.appId)
             .pfxCertificate(app.certFilePath, app.certPassword)
             .tenantId(app.authority)
+            .authorityHost(IngestV2Audience.authorityHost(dmUrl))
             .build(),
           dmUrl)
 
@@ -121,6 +124,7 @@ object IngestV2Authentication {
             .clientId(app.ID)
             .clientSecret(app.password)
             .tenantId(app.authority)
+            .authorityHost(IngestV2Audience.authorityHost(dmUrl))
             .build(),
           dmUrl)
 
@@ -181,13 +185,34 @@ private[v2] object IngestV2Audience {
       .getOrElse(CloudInfo.DEFAULT_KUSTO_SERVICE_RESOURCE_ID)
   }
 
+  /**
+   * The Entra ID login endpoint published by the ingestion endpoint (as the V1 path uses), or the
+   * public cloud one when none is published. Only an https URL with a host and nothing after the
+   * path is accepted, because credentials are sent there.
+   */
+  def authorityHost(dmUrl: String): String = {
+    val login = Option(cloudInfo(dmUrl).getLoginEndpoint)
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .getOrElse(CloudInfo.DEFAULT_PUBLIC_LOGIN_URL)
+    val valid = Try(new java.net.URI(login)).toOption.exists { uri =>
+      "https".equalsIgnoreCase(uri.getScheme) && Option(uri.getHost).exists(_.nonEmpty) &&
+      uri.getRawQuery == null && uri.getRawFragment == null && uri.getRawUserInfo == null
+    }
+    if (!valid) {
+      throw new IllegalArgumentException(
+        s"The login endpoint published by '$dmUrl' is not a valid https URL: '$login'")
+    }
+    login
+  }
+
   // Same as .NET ExtendedString.Join("/", audience, ".default"): the audience is kept as is.
   def scopeOf(audience: String): String = s"$audience/.default"
 
   // Text CloudInfo (kusto-data) puts in the error for a non-success HTTP status.
   private val ErrorStatusMessage = "Error in metadata endpoint, got code: "
 
-  private def cloudInfo(dmUrl: String): CloudInfo = {
+  private[v2] def cloudInfo(dmUrl: String): CloudInfo = {
     try {
       CloudInfo.retrieveCloudInfoForCluster(dmUrl)
     } catch {

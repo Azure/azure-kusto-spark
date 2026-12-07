@@ -175,15 +175,30 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       .toArray
     val reversed = StructType(Array(StructField("b", StringType), StructField("a", StringType)))
     val parquet = options(format = IngestionFormat.Parquet)
-    for (selected <- Seq(Some(IngestionFormat.CSV), None)) {
+    val blankMapping = new SparkIngestionProperties()
+    blankMapping.csvMapping = " "
+    blankMapping.csvMappingNameReference = " "
+    // None: the existing path was chosen while planning (e.g. the configuration could not be read).
+    for {
+      selected <- Seq(Some(IngestionFormat.CSV), None)
+      runtimeFallback <- Seq(false, true)
+      props <- Seq(None, Some(blankMapping))
+    } {
       an[com.microsoft.kusto.spark.exceptions.SchemaMatchException] should be thrownBy
         IngestV2WriterOrchestrator.validateCsvFallback(
-          parquet,
+          parquet.copy(maybeSparkIngestionProperties = props),
           selected,
           reversed,
           target,
-          runtimeFallback = selected.isEmpty)
+          runtimeFallback)
     }
+    an[com.microsoft.kusto.spark.exceptions.SchemaMatchException] should be thrownBy
+      IngestV2WriterOrchestrator.validateCsvFallback(
+        parquet,
+        Some(IngestionFormat.Parquet),
+        reversed,
+        target,
+        runtimeFallback = true)
     IngestV2WriterOrchestrator.validateCsvFallback(
       parquet,
       Some(IngestionFormat.CSV),
@@ -199,7 +214,6 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       None,
       reversed,
       target)
-    IngestV2WriterOrchestrator.validateCsvFallback(parquet, None, reversed, target)
     IngestV2WriterOrchestrator.validateCsvFallback(
       parquet.copy(writeMode = WriteMode.KustoStreaming),
       None,
@@ -285,6 +299,32 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
         options(tokenProvider = Some(missing)),
         config(uploadMethod = Some("Lake"), lakes = Seq(workspaceLake)))
       .isLeft shouldBe true
+  }
+
+  "ingestionFormat" should "accept only csv or parquet, and parquet only with UTC" in {
+    import java.security.InvalidParameterException
+    import KustoDataSourceUtils.parseIngestionFormat
+    val utc = "UTC"
+    parseIngestionFormat(None, utc, ingestV2Applies = true) shouldBe IngestionFormat.CSV
+    parseIngestionFormat(Some(" "), utc, ingestV2Applies = true) shouldBe IngestionFormat.CSV
+    parseIngestionFormat(Some("CSV"), "Asia/Kolkata", ingestV2Applies = true) shouldBe
+      IngestionFormat.CSV
+    // Unknown ids count as UTC, as in the CSV writer (java.util.TimeZone).
+    Seq("UTC", "Etc/UTC", "GMT", "GMT+00:00", "utc", "not-a-zone").foreach { zone =>
+      parseIngestionFormat(Some(" Parquet "), zone, ingestV2Applies = true) shouldBe
+        IngestionFormat.Parquet
+    }
+    Seq("America/New_York", "Europe/London", "PST", "GMT+05:30").foreach { zone =>
+      an[InvalidParameterException] should be thrownBy
+        parseIngestionFormat(Some("parquet"), zone, ingestV2Applies = true)
+    }
+    val error = the[InvalidParameterException] thrownBy
+      parseIngestionFormat(Some("avro-secret"), utc, ingestV2Applies = true)
+    error.getMessage should not include "avro-secret"
+    // Not checked when ingest-v2 is not used (off, or streaming writes).
+    parseIngestionFormat(Some("avro"), utc, ingestV2Applies = false) shouldBe IngestionFormat.CSV
+    parseIngestionFormat(Some("parquet"), "America/New_York", ingestV2Applies = false) shouldBe
+      IngestionFormat.Parquet
   }
 
   "enableIngestV2" should "be off unless the option is set" in {
@@ -521,6 +561,12 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     conf.get(key) shouldBe "dfs.core.windows.net"
     conf.set(key, "WS1.z6.dfs.fabric.microsoft.com")
     IngestV2ParquetWriter.hadoopOptions(conf, staging.abfssDir) shouldBe empty
+
+    val spaced = IngestV2ParquetWriter.stagingLocation(s"$lake/my%20folder", "req-1")
+    spaced.abfssDir should include("/my folder/")
+    conf.set(key, "dfs.core.windows.net")
+    IngestV2ParquetWriter.hadoopOptions(conf, spaced.abfssDir) shouldBe
+      Map(key -> "dfs.core.windows.net,ws1.z6.dfs.fabric.microsoft.com")
   }
 
   "IngestV2RequestProperties" should "convert the connector's CSV mapping and reject anything else" in {
@@ -1168,6 +1214,177 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       cached(aa.copy()) should be theSameInstanceAs responses.head._2
       cached(first.copy()) should be theSameInstanceAs responses(2)._2
     } finally IngestV2ConfigurationProvider.clearCache()
+  }
+
+  "IngestV2Redaction" should "remove SAS tokens from text" in {
+    import IngestV2Redaction.redact
+    redact(s"PUT $storage failed") shouldBe
+      "PUT https://acct.blob.core.windows.net/c1?<redacted> failed"
+    redact("upload: sv=1&sig=abc&se=2") shouldBe "upload: sv=1&sig=<redacted>&se=2"
+    redact("x?sv%3D1%26sig%3Dabc") shouldBe "x?sv%3D1%26sig%3D<redacted>"
+    val amp = "\\" + "u0026" // a JSON-escaped '&', as in a quoted response body
+    redact(s"https://a.b/c?sv=1${amp}sig=abc") shouldBe
+      s"https://a.b/c?<redacted>${amp}sig=<redacted>"
+    val eq = "\\" + "u003d" // a JSON-escaped '='
+    redact(s"https:\\/\\/a.b\\/c?sv=1${amp}SIG${eq}abc") should not include "abc"
+    val plus = "\\" + "u002B"
+    val escAmp = "\\" + "u0026"
+    val escaped = redact(s"sig${eq}ab${plus}cd${escAmp}se=2030")
+    escaped should not include "cd"
+    escaped should endWith(s"${escAmp}se=2030")
+    redact("Status: 403, OperationId op-1, design=kept") shouldBe
+      "Status: 403, OperationId op-1, design=kept"
+    redact(null) shouldBe null
+  }
+
+  it should "keep clean exceptions and rebuild only the ones carrying a SAS" in {
+    import IngestV2Redaction.{sanitize, sanitizingErrors}
+    def printed(e: Throwable): String = {
+      val out = new java.io.StringWriter()
+      e.printStackTrace(new java.io.PrintWriter(out))
+      out.toString
+    }
+    val clean = new IllegalStateException("Status: 500", new java.io.IOException("down"))
+    sanitize(clean) should be theSameInstanceAs clean
+
+    val root = new java.net.SocketTimeoutException("read timed out")
+    val upload = new java.io.IOException(s"PUT $storage", root)
+    val top = new IllegalStateException("Status: 403 OperationId op-1", upload)
+    top.addSuppressed(new RuntimeException(s"also $storage"))
+    val sanitized = sanitize(top)
+    sanitized shouldBe an[IngestV2RedactedException]
+    sanitized.toString shouldBe "java.lang.IllegalStateException: Status: 403 OperationId op-1"
+    sanitized.getStackTrace shouldBe top.getStackTrace
+    sanitized.getCause.toString shouldBe
+      "java.io.IOException: PUT https://acct.blob.core.windows.net/c1?<redacted>"
+    sanitized.getCause.getCause should be theSameInstanceAs root
+    sanitized.getSuppressed should have size 1
+    printed(sanitized) should not include "secret"
+    printed(top) should include("secret")
+
+    // Messages built from a cause's toString are redacted too.
+    printed(sanitize(new RuntimeException(upload))) should not include "secret"
+    val thrown = the[IngestV2RedactedException] thrownBy sanitizingErrors(throw upload)
+    thrown.originalClass shouldBe "java.io.IOException"
+    sanitizingErrors(42) shouldBe 42
+
+    // A SAS below the inspected depth is dropped, not kept.
+    val deep =
+      (1 to 40).foldLeft[Throwable](upload)((cause, i) => new RuntimeException(s"$i", cause))
+    printed(sanitize(deep)) should not include "secret"
+  }
+
+  "IngestV2QueuedWriter.inBatches" should "size every batch with the limit read just before it" in {
+    val limits = Iterator(3, 1, 2, 5)
+    IngestV2QueuedWriter.inBatches((1 to 8).toList, () => limits.next())(identity) shouldBe
+      List(List(1, 2, 3), List(4), List(5, 6), List(7, 8))
+    IngestV2QueuedWriter.inBatches(List.empty[Int], () => fail("not asked"))(identity) shouldBe
+      empty
+  }
+
+  "V2BlobWriteResource" should "not print the SAS of its blob" in {
+    V2BlobWriteResource(new java.io.ByteArrayOutputStream(), storage).toString should not include
+      "secret"
+  }
+
+  "SasExpiry" should "read the expiry of a SAS URL" in {
+    SasExpiry.of("https://a/c?sv=1&se=2026-01-02T03%3A04%3A05Z&sig=x") shouldBe
+      Some(Instant.parse("2026-01-02T03:04:05Z"))
+    SasExpiry.of("https://a/c?SE=2026-01-02T03:04:05%2B01:00") shouldBe
+      Some(Instant.parse("2026-01-02T02:04:05Z"))
+    SasExpiry.of("https://a/c?sig=x&se=2026-01-02") shouldBe
+      Some(Instant.parse("2026-01-02T00:00:00Z"))
+    SasExpiry.of("https://a/c?sig=x") shouldBe None
+    SasExpiry.of("https://a/c?se=soon") shouldBe None
+    SasExpiry.of("https://a/c") shouldBe None
+  }
+
+  "IngestV2QueuedWriter.containerForNewBlob" should "renew a SAS that expires soon, never switching to lake folders" in {
+    val now = Instant.parse("2026-01-01T00:00:00Z")
+    def container(name: String, expiresIn: Duration) =
+      s"https://acct.blob.core.windows.net/$name?se=${now.plus(expiresIn)}&sig=s"
+    val expiring = container("old", Duration.ofMinutes(5))
+    val valid = container("new", Duration.ofHours(2))
+    final class Source(now: Option[IngestionConfig], renewed: Option[IngestionConfig])
+        extends IngestionConfigSource {
+      var renewals = 0
+      override def current(): Option[IngestionConfig] = now
+      override def renew(observedAtNanos: Long): Option[IngestionConfig] = {
+        renewals += 1
+        renewed
+      }
+    }
+    def pick(planned: String, source: Source, slot: Int = 0) =
+      IngestV2QueuedWriter.containerForNewBlob(planned, slot, source, () => now)
+
+    // A valid SAS from the current configuration is used without asking the service.
+    val fresh = new Source(Some(config(blobs = Seq(expiring, valid))), None)
+    pick(expiring, fresh, slot = 3) shouldBe valid
+    fresh.renewals shouldBe 0
+    // Expiring soon: renewed.
+    val renewing =
+      new Source(Some(config(blobs = Seq(expiring))), Some(config(blobs = Seq(valid))))
+    pick(expiring, renewing) shouldBe valid
+    renewing.renewals shouldBe 1
+    // No configuration: the planned container; a SAS without a readable expiry is used as is.
+    pick(storage, new Source(None, None)) shouldBe storage
+    // Lake folders only: the planned container, not a lake folder.
+    pick(
+      valid,
+      new Source(Some(config(blobs = Seq.empty, lakes = Seq(lake))), None)) shouldBe valid
+    // Still expiring after renewing: fail without printing the URL.
+    val error = the[IllegalStateException] thrownBy pick(
+      expiring,
+      new Source(Some(config(blobs = Seq(expiring))), Some(config(blobs = Seq(expiring)))))
+    error.getMessage should not include "sig="
+
+    // Batches never exceed the current service limit, nor the planned one.
+    IngestV2QueuedWriter.currentBatchLimit(20, new Source(Some(config()), None)) shouldBe 20
+    IngestV2QueuedWriter.currentBatchLimit(
+      20,
+      new Source(Some(config().copy(maxBlobsPerBatch = 5)), None)) shouldBe 5
+    IngestV2QueuedWriter.currentBatchLimit(20, new Source(None, None)) shouldBe 20
+  }
+
+  "IngestV2ConfigurationProvider.expire" should "make one refresh for every task that saw the same configuration" in {
+    val dm = "https://ingest-expire-test.kusto.windows.net"
+    val response = new ConfigurationResponse(
+      new ContainerSettings(List(new ContainerInfo(storage)).asJava, null, null, null),
+      new IngestionSettings(5L, 1L, "Rest"))
+    try {
+      val seenBefore = System.nanoTime()
+      IngestV2ConfigurationProvider.seed(
+        dm,
+        auth,
+        response,
+        IngestionConfig.fromConfigurationResponse(response).get)
+      // A task that read an older configuration does not discard the newer one.
+      IngestV2ConfigurationProvider.expire(dm, auth, seenBefore)
+      IngestV2ConfigurationProvider.isCached(dm, auth) shouldBe true
+      IngestV2ConfigurationProvider.expire(dm, auth, System.nanoTime())
+      IngestV2ConfigurationProvider.isCached(dm, auth) shouldBe false
+    } finally IngestV2ConfigurationProvider.clearCache()
+  }
+
+  "IngestV2Audience.authorityHost" should "use the login endpoint published by the endpoint" in {
+    import com.microsoft.azure.kusto.data.auth.CloudInfo
+    import reactor.core.publisher.Mono
+    def endpoint(name: String, login: String): String = {
+      val dm = s"https://ingest-authority-$name.kusto.windows.net"
+      CloudInfo.manuallyAddToCache(
+        dm,
+        Mono.just(new CloudInfo(false, login, "app", "redirect", "https://kusto.x", "fpa")))
+      dm
+    }
+    IngestV2Audience.authorityHost(endpoint("gov", "https://login.microsoftonline.us")) shouldBe
+      "https://login.microsoftonline.us"
+    IngestV2Audience.authorityHost(endpoint("blank", "")) shouldBe
+      CloudInfo.DEFAULT_PUBLIC_LOGIN_URL
+    Seq("http://login.example.com", "https://login.example.com?x=1", "https:///path").foreach {
+      login =>
+        an[IllegalArgumentException] should be thrownBy IngestV2Audience.authorityHost(
+          endpoint(Integer.toHexString(login.hashCode), login))
+    }
   }
 
   private def status(succeeded: Long, failed: Long, inProgress: Long, canceled: Long) =

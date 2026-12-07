@@ -140,7 +140,7 @@ object IngestionConfig {
       case e: Exception =>
         KDSU.logWarn(
           myName,
-          s"Failed to parse the ingestion configuration: ${e.getClass.getSimpleName}: ${e.getMessage}")
+          s"Failed to parse the ingestion configuration: ${IngestV2Redaction.describe(e)}")
         None
     }
   }

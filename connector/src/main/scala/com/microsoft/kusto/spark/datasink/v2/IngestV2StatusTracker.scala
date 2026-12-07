@@ -196,7 +196,8 @@ object IngestV2StatusTracker {
       case Some(e) =>
         KDSU.logWarn(
           myName,
-          s"Reading the status of ingestion operation ${op.operationId} failed, will retry: $e")
+          s"Reading the status of ingestion operation ${op.operationId} failed, will retry: ${IngestV2Redaction
+              .describe(e)}")
       case None if hasFailed(t.counts, op.blobCount) =>
         throw new IllegalStateException(
           s"Ingestion operation ${op.operationId} into '${op.table}' did not fully succeed " +

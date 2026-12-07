@@ -49,7 +49,8 @@ object IngestV2ParquetWriter {
    * only when the runtime defines such a list.
    */
   private[v2] def hadoopOptions(base: Configuration, abfssDir: String): Map[String, String] = {
-    val host = new URI(abfssDir).getHost
+    // Hadoop's Path escapes characters (e.g. spaces) that java.net.URI rejects.
+    val host = new Path(abfssDir).toUri.getHost
     Option(base.get(ValidEndpointsKey)).map(_.trim) match {
       case Some(current) if current.nonEmpty =>
         val endpoints = current.split(',').map(_.trim).filter(_.nonEmpty)
@@ -79,7 +80,8 @@ object IngestV2ParquetWriter {
       maxBlobsPerBatch: Int,
       maxFileSizeBytes: Long,
       writeOptions: WriteOptions,
-      onSubmit: () => Unit): List[IngestV2SubmittedOperation] = {
+      onSubmit: () => Unit,
+      configSource: IngestionConfigSource): List[IngestV2SubmittedOperation] = {
 
     val staging = stagingLocation(lakeFolder, writeOptions.requestId)
     val baseConf = data.sparkSession.sparkContext.hadoopConfiguration
@@ -111,7 +113,10 @@ object IngestV2ParquetWriter {
         try fs.delete(dir, true)
         catch {
           case e: Exception =>
-            KDSU.logWarn(myName, s"Could not delete the Parquet files of a rejected write: $e")
+            KDSU.logWarn(
+              myName,
+              "Could not delete the Parquet files of a rejected write: " +
+                IngestV2Redaction.describe(e))
         }
         throw new IllegalStateException(message)
     }
@@ -129,19 +134,18 @@ object IngestV2ParquetWriter {
         enableTracking = writeOptions.writeMode == WriteMode.Transactional)
     val urls = files.map(name => s"${staging.blobDirUrl}/$name")
     onSubmit()
-    val operations = urls
-      .grouped(maxBlobsPerBatch)
-      .map { batch =>
-        IngestV2QueuedWriter.submit(
-          queuedClient,
-          database,
-          table,
-          batch,
-          props,
-          Format.parquet,
-          CompressionType.NONE)
-      }
-      .toList
+    val operations = IngestV2QueuedWriter.inBatches(
+      urls,
+      () => IngestV2QueuedWriter.currentBatchLimit(maxBlobsPerBatch, configSource)) { batch =>
+      IngestV2QueuedWriter.submit(
+        queuedClient,
+        database,
+        table,
+        batch,
+        props,
+        Format.parquet,
+        CompressionType.NONE)
+    }
 
     KDSU.logInfo(
       myName,

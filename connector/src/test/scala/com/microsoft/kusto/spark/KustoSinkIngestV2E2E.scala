@@ -9,6 +9,7 @@ import com.microsoft.kusto.spark.KustoTestUtils.getSystemTestOptions
 import com.microsoft.kusto.spark.common.KustoDebugOptions
 import com.microsoft.kusto.spark.datasink.v2.IngestV2TestHooks
 import com.microsoft.kusto.spark.datasink.{
+  IngestionFormat,
   KustoSinkOptions,
   SchemaAdjustmentMode,
   SinkTableCreationMode,
@@ -451,14 +452,18 @@ class KustoSinkIngestV2E2E extends AnyFlatSpec with BeforeAndAfterAll {
     assertIds(table, 0, 5000)
   }
 
-  it should "write CSV when parquet is requested but the service gives storage containers" taggedAs KustoE2E in {
+  it should "write Parquet to lake folders, and CSV when the service gives storage containers" taggedAs KustoE2E in {
     val table = newTable("parquet_requested")
+    IngestV2TestHooks.lastWrite = None
     write(
       ids(0, 1000, 4),
       table,
       WriteMode.Transactional,
       extra = Map(KustoSinkOptions.KUSTO_INGESTION_FORMAT -> "parquet"))
     assertIds(table, 0, 1000)
+    val (format, toLakeFolders) =
+      IngestV2TestHooks.lastWrite.getOrElse(fail("the write did not use ingest-v2"))
+    assert(format == (if (toLakeFolders) IngestionFormat.Parquet else IngestionFormat.CSV))
   }
 
   it should "leave streaming writes on the existing path" taggedAs KustoE2E in {

@@ -10,6 +10,7 @@ import com.microsoft.azure.kusto.ingest.v2.client.QueuedIngestClient
 import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
 import com.microsoft.azure.kusto.ingest.v2.models.{Format, IngestRequestProperties}
 import com.microsoft.azure.kusto.ingest.v2.source.{BlobSource, CompressionType}
+import com.microsoft.azure.storage.OperationContext
 import com.microsoft.azure.storage.blob.{BlobRequestOptions, CloudBlockBlob}
 import com.microsoft.kusto.spark.datasink.{
   CountingWriter,
@@ -29,15 +30,16 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.types.StructType
 
 import java.io.{BufferedWriter, OutputStream, OutputStreamWriter}
-import java.net.URI
+import java.net.{URI, URLDecoder}
 import java.nio.charset.StandardCharsets
 import java.time.format.DateTimeFormatter
-import java.time.{Instant, ZoneId}
+import java.time.{Duration, Instant, LocalDate, OffsetDateTime, ZoneId, ZoneOffset}
 import java.util.concurrent.{CompletableFuture, ExecutionException, TimeUnit, TimeoutException}
 import java.util.zip.GZIPOutputStream
 import java.util.{TimeZone, UUID}
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 
 /**
  * Writes one Spark partition as gzipped CSV blobs to the storage chosen from the ingestion
@@ -70,7 +72,8 @@ object IngestV2QueuedWriter {
       maxBlobsPerBatch: Int,
       maxBlobSizeBytes: Long,
       writeOptions: WriteOptions,
-      batchIdForTracing: String): List[IngestV2SubmittedOperation] = {
+      batchIdForTracing: String,
+      configSource: IngestionConfigSource): List[IngestV2SubmittedOperation] = {
 
     val partitionId = TaskContext.getPartitionId()
     val timeZone = TimeZone.getTimeZone(writeOptions.timeZone).toZoneId
@@ -78,16 +81,26 @@ object IngestV2QueuedWriter {
       KustoQueryUtils.simplifyName(s"${database}_${table}_${writeOptions.requestId}")
     val props = requestProperties(writeOptions, fullBlob = false)
     val fullBlobProps = requestProperties(writeOptions, fullBlob = true)
-    val target = BlobTarget(targets.pathFor(partitionId), targets.isLake, writeOptions)
+    val target =
+      BlobTarget(
+        targets.pathFor(partitionId),
+        partitionId,
+        targets.isLake,
+        writeOptions,
+        configSource)
 
     val pendingFull = ListBuffer[String]()
     val operations = ListBuffer[IngestV2SubmittedOperation]()
     var blobNumber = 0
     var current: Option[V2BlobWriteResource] = None
 
+    def batchLimit(): Int = currentBatchLimit(maxBlobsPerBatch, configSource)
+
     def submitFull(): Unit = {
       if (pendingFull.nonEmpty) {
-        operations += submit(queuedClient, database, table, pendingFull.toList, fullBlobProps)
+        operations ++= inBatches(pendingFull.toList, batchLimit _) { batch =>
+          submit(queuedClient, database, table, batch, fullBlobProps)
+        }
         pendingFull.clear()
       }
     }
@@ -112,7 +125,7 @@ object IngestV2QueuedWriter {
         RowCSVWriterUtils.writeRowAsCSV(row, schema, timeZone, blob.csvWriter)
         if (blob.csvWriter.getCounter >= maxBlobSizeBytes) {
           seal().foreach(pendingFull += _)
-          if (pendingFull.size >= maxBlobsPerBatch) submitFull()
+          if (pendingFull.size >= batchLimit()) submitFull()
         }
       }
       submitFull()
@@ -209,7 +222,7 @@ object IngestV2QueuedWriter {
             s"Submitting blobs to '$target' failed (attempt $attempt of $MaxSubmitAttempts), " +
               (if (unanswered)
                  "the outcome is unknown, so the service may have taken them; resending once"
-               else "retrying") + s" in ${wait}ms: $e")
+               else "retrying") + s" in ${wait}ms: ${IngestV2Redaction.describe(e)}")
           sleep(wait)
           if (isCancelled(e) || System.nanoTime() >= deadlineNanos) throw e
           attempt += 1
@@ -281,6 +294,66 @@ object IngestV2QueuedWriter {
         code.toInt
       })
 
+  /**
+   * The service's current limit of blobs per request, never above the planned one. The SDK
+   * rejects larger requests, and the limit may have been lowered since the write was planned.
+   */
+  private[v2] def currentBatchLimit(planned: Int, configSource: IngestionConfigSource): Int =
+    configSource.current().map(c => math.min(c.maxBlobsPerBatch, planned)).getOrElse(planned)
+
+  /** Submits `items` in order, sizing each batch with the limit read just before it is sent. */
+  private[v2] def inBatches[T, R](items: List[T], limit: () => Int)(
+      send: List[T] => R): List[R] = {
+    val results = List.newBuilder[R]
+    var rest = items
+    while (rest.nonEmpty) {
+      val (batch, remaining) = rest.splitAt(math.max(1, limit()))
+      results += send(batch)
+      rest = remaining
+    }
+    results.result()
+  }
+
+  /** A new blob is only started with a SAS that stays valid at least this long. */
+  private[v2] val SasExpiryMargin: Duration = Duration.ofMinutes(30)
+
+  /**
+   * The storage container for a new blob. The SAS read when the write was planned may expire
+   * during a long write (the service renews it; the existing path also reads it again for every
+   * blob), so the container is taken from the current configuration; a SAS that expires soon is
+   * renewed, and the blob is not started if no newer one can be read. Only storage containers are
+   * used, even if the configuration now prefers lake folders.
+   */
+  private[v2] def containerForNewBlob(
+      planned: String,
+      slot: Int,
+      configSource: IngestionConfigSource,
+      now: () => Instant = () => Instant.now()): String = {
+    def pick(config: Option[IngestionConfig]): String =
+      config
+        .map(_.blobPaths)
+        .filter(_.nonEmpty)
+        .map(paths => paths(Math.floorMod(slot, paths.size)))
+        .getOrElse(planned)
+    def usable(url: String): Boolean =
+      SasExpiry.of(url).forall(_.isAfter(now().plus(SasExpiryMargin)))
+
+    val observedAt = System.nanoTime()
+    val current = pick(configSource.current())
+    if (usable(current)) {
+      current
+    } else {
+      val renewed = pick(configSource.renew(observedAt))
+      if (usable(renewed)) renewed
+      else {
+        throw new IllegalStateException(
+          s"The SAS of the ingestion storage container expires within " +
+            s"${SasExpiryMargin.toMinutes} minutes and no newer one could be read from the " +
+            "ingestion configuration")
+      }
+    }
+  }
+
   /** Waits for a submission with a hard upper bound, unwrapping the SDK's error. */
   private[v2] def awaitSubmit[T](future: CompletableFuture[T], timeoutMillis: Long): T = {
     try future.get(timeoutMillis, TimeUnit.MILLISECONDS)
@@ -304,7 +377,12 @@ object IngestV2QueuedWriter {
   }
 
   private object BlobTarget {
-    def apply(path: String, isLake: Boolean, writeOptions: WriteOptions): BlobTarget =
+    def apply(
+        path: String,
+        slot: Int,
+        isLake: Boolean,
+        writeOptions: WriteOptions,
+        configSource: IngestionConfigSource): BlobTarget =
       if (isLake) {
         new LakeTarget(
           path,
@@ -313,23 +391,29 @@ object IngestV2QueuedWriter {
               "Uploading to a OneLake lake folder requires a storage token provider " +
                 "(storageTokenProviderClasspath)")))
       } else {
-        new SasContainerTarget(path)
+        new SasContainerTarget(path, slot, configSource)
       }
   }
 
-  private final class SasContainerTarget(containerUrlWithSas: String) extends BlobTarget {
-    private val (baseUrl, sas) = {
-      val idx = containerUrlWithSas.indexOf('?')
-      if (idx < 0) (containerUrlWithSas, "")
-      else (containerUrlWithSas.substring(0, idx), containerUrlWithSas.substring(idx + 1))
-    }
-
+  private final class SasContainerTarget(
+      planned: String,
+      slot: Int,
+      configSource: IngestionConfigSource)
+      extends BlobTarget {
     override def newBlob(name: String): V2BlobWriteResource = {
+      val containerUrlWithSas = containerForNewBlob(planned, slot, configSource)
+      val idx = containerUrlWithSas.indexOf('?')
+      val (baseUrl, sas) =
+        if (idx < 0) (containerUrlWithSas, "")
+        else (containerUrlWithSas.substring(0, idx), containerUrlWithSas.substring(idx + 1))
       val blobUrl = if (sas.isEmpty) s"$baseUrl/$name" else s"$baseUrl/$name?$sas"
       val blob = new CloudBlockBlob(new URI(blobUrl))
       val options = new BlobRequestOptions()
       options.setConcurrentRequestCount(4)
-      V2BlobWriteResource(blob.openOutputStream(null, options, null), blobUrl)
+      // The storage library logs full request URLs (with the SAS) when logging is enabled.
+      val context = new OperationContext()
+      context.setLoggingEnabled(false)
+      V2BlobWriteResource(blob.openOutputStream(null, options, context), blobUrl)
     }
   }
 
@@ -411,12 +495,38 @@ private[v2] final case class V2BlobWriteResource(target: OutputStream, blobUrl: 
   /** Flushes and commits the blob. */
   def close(): Unit = buffer.close()
 
+  override def toString: String =
+    s"V2BlobWriteResource(${IngestV2Redaction.redact(blobUrl)})"
+
   /** Best-effort release after a failure; the uncommitted blob is discarded by the service. */
   def abort(): Unit = {
     gzip.release()
     try target.close()
     catch { case _: Exception => }
   }
+}
+
+/** Reads the expiry ("se") of a SAS URL. */
+private[v2] object SasExpiry {
+  def of(url: String): Option[Instant] = {
+    val query = url.indexOf('?')
+    if (query < 0) None
+    else
+      url
+        .substring(query + 1)
+        .split('&')
+        .collectFirst {
+          case p if p.length > 3 && p.substring(0, 3).equalsIgnoreCase("se=") => p.substring(3)
+        }
+        .flatMap(v => Try(URLDecoder.decode(v, "UTF-8")).toOption)
+        .flatMap(parse)
+  }
+
+  private def parse(value: String): Option[Instant] =
+    Try(Instant.parse(value))
+      .orElse(Try(OffsetDateTime.parse(value).toInstant))
+      .orElse(Try(LocalDate.parse(value).atStartOfDay(ZoneOffset.UTC).toInstant))
+      .toOption
 }
 
 /** GZIP stream whose native compressor can be freed without writing to the target. */

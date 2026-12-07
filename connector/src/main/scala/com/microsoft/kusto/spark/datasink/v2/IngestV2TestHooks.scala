@@ -3,6 +3,8 @@
 
 package com.microsoft.kusto.spark.datasink.v2
 
+import com.microsoft.kusto.spark.datasink.IngestionFormat
+
 /**
  * Test-only switches, so end-to-end tests can run the ingest-v2 path against clusters whose
  * configuration does not ask for it, and see ingest-v2 failures instead of a silent fallback.
@@ -12,8 +14,14 @@ private[kusto] object IngestV2TestHooks {
   @volatile var configOverride: Option[IngestionConfig => IngestionConfig] = None
   @volatile var failInsteadOfFallback: Boolean = false
 
+  /**
+   * The format of the last ingest-v2 write on this driver, and whether it went to lake folders.
+   */
+  @volatile var lastWrite: Option[(IngestionFormat.IngestionFormat, Boolean)] = None
+
   def reset(): Unit = {
     configOverride = None
     failInsteadOfFallback = false
+    lastWrite = None
   }
 }

@@ -38,7 +38,9 @@ class IngestV2ClientProvider(
       try IngestV2SdkLifecycle.close(queuedClient)
       catch {
         case e: Exception =>
-          KDSU.logDebug(myName, s"Ignoring failure while closing the ingest client: $e")
+          KDSU.logDebug(
+            myName,
+            s"Ignoring failure while closing the ingest client: ${IngestV2Redaction.describe(e)}")
       }
     }
   }
