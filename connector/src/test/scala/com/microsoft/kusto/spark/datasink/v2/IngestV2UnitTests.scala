@@ -1237,6 +1237,9 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     url should not include "cd"
     url should not include "se=1"
     url should include(s"${slash}c?$Redacted")
+    val longPath = "%2F" * 20000
+    redact(s"https://a.b/$longPath?sig=${longPath}x") shouldBe s"https://a.b/$longPath?$Redacted"
+    redact(s"sig=${longPath}x") shouldBe s"sig=$Redacted"
     redact("Status: 403, OperationId op-1, design=kept") shouldBe
       "Status: 403, OperationId op-1, design=kept"
     redact(null) shouldBe null

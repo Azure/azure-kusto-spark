@@ -17,12 +17,12 @@ private[kusto] object IngestV2Redaction {
   // The query string of an http(s) URL, also inside JSON text where "/" may be written "\/" and
   // any character as a backslash-u escape. It ends at whitespace, quotes or another backslash escape.
   private val UrlQuery =
-    """(?i)(https?:\\?/\\?/(?:\\/|[^\s?#"'<>\\])+)\?(?:\\u[0-9a-f]{4}|\\/|[^\s#"'<>\\])*""".r
+    """(?i)(https?:\\?/\\?/(?:\\/|[^\s?#"'<>\\])++)\?(?:\\u[0-9a-f]{4}|\\/|[^\s#"'<>\\])*+""".r
   // A signature outside a recognisable URL, also URL-encoded ("sig%3D"), JSON-escaped
   // ("sig\u003d") or after "\u0026". The value may itself hold JSON escapes; it ends at "&",
   // an escaped "&" or a character that cannot be part of it.
   private val Signature =
-    """(?i)((?<![a-z])sig(?:=|%3D|\\u003d))(?:\\u(?!0026)[0-9a-f]{4}|\\/|[^&\s"'<>\\])+""".r
+    """(?i)((?<![a-z])sig(?:=|%3D|\\u003d))(?:\\u(?!0026)[0-9a-f]{4}|\\/|[^&\s"'<>\\])++""".r
 
   def redact(text: String): String =
     if (text == null) null
