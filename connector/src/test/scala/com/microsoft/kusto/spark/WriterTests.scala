@@ -54,6 +54,11 @@ class WriterTests extends AnyFlatSpec with Matchers {
         .load("src/test/resources/TestData/json/TestDynamicFields.json")
   }
 
+  "queueRequestOptions" should "limit each queue post attempt to 40 seconds" in {
+    KustoWriter.queueRequestOptions.getTryTimeoutDuration shouldBe java.time.Duration.ofSeconds(
+      40)
+  }
+
   "convertRowToCsv" should "convert the row as expected" in {
     val df: DataFrame = getDF(isNestedSchema = true)
     val dfRow: InternalRow = df.queryExecution.toRdd.collect().head
