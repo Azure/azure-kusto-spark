@@ -43,7 +43,7 @@ jobs:
   - bash: |
       set -euo pipefail
 
-      source_ref="$(Build.SourceBranch)"
+      source_ref="${BUILD_SOURCEBRANCH}"
       if [[ -n "${SOURCE_TAG}" ]]; then
         source_ref="${SOURCE_TAG}"
         if [[ "${source_ref}" != refs/tags/* ]]; then
@@ -116,8 +116,7 @@ jobs:
           -DkustoAadAppId="${kustoAadAppId}" \
           -DkustoAadAuthorityID="${kustoAadAuthorityID}" \
           -DkustoDatabase="${kustoDatabase}" \
-          -DkustoCluster="${kustoCluster}" \
-          -DaccessToken="${accessToken}"
+          -DkustoCluster="${kustoCluster}"
     env:
       MAVEN_OPTS: -Dmaven.repo.local=$(Pipeline.Workspace)/.m2/repository
 

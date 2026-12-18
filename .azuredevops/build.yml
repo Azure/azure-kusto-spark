@@ -202,7 +202,6 @@ jobs:
             -DkustoAadAuthorityID="${kustoAadAuthorityID}" \
             -DkustoDatabase="${kustoDatabase}" \
             -DkustoCluster="${kustoCluster}" \
-            -DaccessToken="${accessToken}" \
             -DingestStorageUrl="${ingestStorageUrl}" \
             -DingestStorageContainer="${ingestStorageContainer}"
       env:
