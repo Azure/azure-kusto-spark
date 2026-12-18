@@ -442,6 +442,36 @@ object KustoDataSourceUtils {
       requestId: String,
       clientRequestProperties: ClientRequestProperties)
 
+  /**
+   * The ingest-v2 file format. Values are only checked when ingest-v2 may be used. Parquet stores
+   * timestamps as UTC instants, so it cannot honor another time zone the way CSV does.
+   */
+  private[kusto] def parseIngestionFormat(
+      value: Option[String],
+      timeZone: String,
+      ingestV2Applies: Boolean): IngestionFormat.IngestionFormat = {
+    val format = value.map(_.trim.toLowerCase(Locale.ROOT)) match {
+      case None | Some("") | Some("csv") => IngestionFormat.CSV
+      case Some("parquet") => IngestionFormat.Parquet
+      case Some(_) if ingestV2Applies =>
+        throw new InvalidParameterException(
+          s"Invalid value for '${KustoSinkOptions.KUSTO_INGESTION_FORMAT}'; supported values " +
+            "are 'csv' and 'parquet'")
+      case Some(_) => IngestionFormat.CSV
+    }
+    if (ingestV2Applies && format == IngestionFormat.Parquet && !isUtc(timeZone)) {
+      throw new InvalidParameterException(
+        s"'${KustoSinkOptions.KUSTO_INGESTION_FORMAT}' 'parquet' writes timestamps in UTC, so " +
+          s"the '${DateTimeUtils.TIMEZONE_OPTION}' option must be UTC; use the 'csv' format " +
+          "to write timestamps in another time zone")
+    }
+    format
+  }
+
+  // Read like the CSV writer does (java.util.TimeZone), where an unknown id means UTC.
+  private def isUtc(timeZone: String): Boolean =
+    java.util.TimeZone.getTimeZone(timeZone).toZoneId.normalized() == java.time.ZoneOffset.UTC
+
   def parseSinkParameters(
       parameters: Map[String, String],
       mode: SaveMode = SaveMode.Append): SinkParameters = {
@@ -566,6 +596,37 @@ object KustoDataSourceUtils {
       addSourceLocationTransform,
       maybeSparkIngestionProperties)
 
+    val enableIngestV2 = parameters
+      .get(KustoDebugOptions.KUSTO_ENABLE_INGEST_V2)
+      .flatMap(Option(_))
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .exists(_.toBoolean)
+    val ingestV2Applies = enableIngestV2 && writeMode != WriteMode.KustoStreaming
+
+    // The ingest-v2 options are not read at all when ingest-v2 cannot be used.
+    val storageTokenProvider: Option[StorageTokenProvider] =
+      if (ingestV2Applies) {
+        parameters
+          .get(KustoSinkOptions.KUSTO_STORAGE_TOKEN_PROVIDER_CLASSPATH)
+          .flatMap(Option(_))
+          .map(_.trim)
+          .filter(_.nonEmpty)
+          .map(new com.microsoft.kusto.spark.datasink.v2.LazyStorageTokenProvider(_, parameters))
+      } else {
+        None
+      }
+
+    val ingestionFormat =
+      if (ingestV2Applies) {
+        parseIngestionFormat(
+          parameters.get(KustoSinkOptions.KUSTO_INGESTION_FORMAT).flatMap(Option(_)),
+          parameters.getOrElse(DateTimeUtils.TIMEZONE_OPTION, "UTC"),
+          ingestV2Applies = true)
+      } else {
+        IngestionFormat.CSV
+      }
+
     val writeOptions = WriteOptions(
       pollingOnDriver,
       tableCreation,
@@ -582,7 +643,10 @@ object KustoDataSourceUtils {
       userTempTableName,
       streamIngestMaxSize,
       maybeIngestionStorageParameters,
-      kustoCustomDebugOptions)
+      kustoCustomDebugOptions,
+      enableIngestV2,
+      ingestionFormat,
+      storageTokenProvider)
 
     if (sourceParameters.kustoCoordinates.table.isEmpty) {
       throw new InvalidParameterException(

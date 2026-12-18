@@ -12,7 +12,7 @@ Tags are created as `v4.2_{version}` (Spark 4.2 / master), `v4.0_{version}` (Spa
 - None
 
 ### Added
-- None
+- Ingest-v2 write path for queued and transactional writes, used when the hidden `enableIngestV2` option is set and the service asks for REST ingestion or OneLake uploads (for Fabric Private Link). Off by default; streaming writes are unchanged. See `docs/INGEST_V2_SPECS_AND_INTEGRATION.md`
 
 ### Fixed
 - None
