@@ -88,7 +88,9 @@ private[kusto] case class DistributedReadModeTransientCacheKey(
 private[kusto] case class DistributedReadModeTransientCacheEntry(
     paths: Seq[String],
     storage: TransientStorageParameters,
-    storageProtocol: String)
+    storageProtocol: String,
+    pushedColumns: Seq[String] = Seq.empty,
+    pushedFilters: Seq[Filter] = Seq.empty)
 
 object KustoReader {
   private val className = this.getClass.getSimpleName
@@ -304,9 +306,15 @@ object KustoReader {
         request.kustoCoordinates,
         request.authentication,
         options.enableExportStorageApi)
+      val filter = determineFilterPushDown(
+        options.queryFilterPushDown,
+        queryFilterPushDownDefault = false,
+        filtering)
+      // One entry per query: an export made with other pushed-down filters is replaced, not kept.
       val cachedExport = distributedReadModeTransientCache
         .get(key)
-        .filter(cachedExportMatches(_, exportStorage, protocol))
+        .filter(cached =>
+          cachedExportMatches(cached, exportStorage, protocol) && sameFiltering(cached, filter))
       if (cachedExport.isDefined) {
         KDSU.logInfo(
           className,
@@ -321,12 +329,9 @@ object KustoReader {
         KDSU.logInfo(
           className,
           "distributedReadModeTransientCache: miss, exporting to cache paths")
-        val filter = determineFilterPushDown(
-          options.queryFilterPushDown,
-          queryFilterPushDownDefault = false,
-          filtering)
         val exported =
           exportToStorage(kustoClient, request, exportStorage, options, filter, protocol)
+            .copy(pushedColumns = filter.columns.toSeq, pushedFilters = filter.filters.toSeq)
         distributedReadModeTransientCache(key) = exported
         exported
       }
@@ -452,6 +457,12 @@ object KustoReader {
         copy
       },
       storage.endpointSuffix)
+
+  /** With pushdown on, the export holds only the pushed columns and rows. */
+  private[kusto] def sameFiltering(
+      cached: DistributedReadModeTransientCacheEntry,
+      filter: KustoFiltering): Boolean =
+    cached.pushedColumns == filter.columns.toSeq && cached.pushedFilters == filter.filters.toSeq
 
   private[kusto] def cachedExportMatches(
       cached: DistributedReadModeTransientCacheEntry,

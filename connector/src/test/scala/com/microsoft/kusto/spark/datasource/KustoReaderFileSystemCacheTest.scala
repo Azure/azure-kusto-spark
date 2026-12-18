@@ -668,6 +668,28 @@ class KustoReaderFileSystemCacheTest extends AnyFlatSpec with Matchers {
     KustoReader.cachedExportMatches(cached, source, "abfss") shouldBe false
   }
 
+  it should "only be reused for the same pushed-down filtering" in {
+    import org.apache.spark.sql.sources.{EqualTo, In}
+    // Pushdown off exports everything, so its effective filtering is empty.
+    val off = KustoFiltering()
+    val unfiltered = DistributedReadModeTransientCacheEntry(Seq("export"), null, "abfss")
+    KustoReader.sameFiltering(unfiltered, off) shouldBe true
+
+    val us = KustoFiltering(Array("Region"), Array(EqualTo("Region", "US")))
+    KustoReader.sameFiltering(unfiltered, us) shouldBe false
+    val usExport =
+      unfiltered.copy(pushedColumns = us.columns.toSeq, pushedFilters = us.filters.toSeq)
+    KustoReader.sameFiltering(usExport, us) shouldBe true
+    KustoReader.sameFiltering(
+      usExport,
+      KustoFiltering(Array("Region"), Array(EqualTo("Region", "EU")))) shouldBe false
+    KustoReader.sameFiltering(usExport, KustoFiltering(Array("Region"))) shouldBe false
+    val in = KustoFiltering(Array("Region"), Array(In("Region", Array("US", "EU"))))
+    KustoReader.sameFiltering(
+      usExport.copy(pushedFilters = in.filters.toSeq),
+      KustoFiltering(Array("Region"), Array(In("Region", Array("US", "EU"))))) shouldBe true
+  }
+
   "Read lifecycle cleanup" should "close abandoned streams on driver failure" in {
     withReadback { (spark, account, path, conf) =>
       val options = KustoReader.blobReadOptions(spark, storage(account, "sig=failed"), "abfss")
