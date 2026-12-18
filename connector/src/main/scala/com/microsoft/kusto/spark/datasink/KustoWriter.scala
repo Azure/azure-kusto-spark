@@ -17,7 +17,6 @@ import com.microsoft.azure.kusto.ingest.{
   IngestionProperties,
   ManagedStreamingIngestClient
 }
-import com.microsoft.azure.storage.OperationContext
 import com.microsoft.azure.storage.blob.{BlobRequestOptions, CloudBlockBlob}
 import com.microsoft.kusto.spark.authentication.KustoAuthentication
 import com.microsoft.kusto.spark.common.KustoCoordinates
@@ -710,24 +709,13 @@ object KustoWriter {
     val containerAndSas =
       client.getTempBlobForIngestion(kustoParameters.writeOptions.maybeIngestionBlobStorage)
 
-    val blobUri =
-      try new URI(s"${containerAndSas.containerUrl}/$blobName${containerAndSas.sas}")
-      catch {
-        // The exception quotes the whole URL, SAS included.
-        case _: java.net.URISyntaxException =>
-          throw new IllegalArgumentException(
-            s"Invalid blob URL for blob '$blobName' in container " +
-              s"'${containerAndSas.containerUrl}'")
-      }
-    val currentBlob = new CloudBlockBlob(blobUri)
+    val currentBlob = new CloudBlockBlob(
+      new URI(s"${containerAndSas.containerUrl}/$blobName${containerAndSas.sas}"))
     val currentSas = containerAndSas.sas
     val options = new BlobRequestOptions()
     options.setConcurrentRequestCount(4) // Should be configured from outside
-    // The storage library logs full request URLs (with the SAS) when logging is enabled.
-    val operationContext = new OperationContext()
-    operationContext.setLoggingEnabled(false)
     val gzip: GZIPOutputStream = new GZIPOutputStream(
-      currentBlob.openOutputStream(null, options, operationContext))
+      currentBlob.openOutputStream(null, options, null))
 
     val writer = new OutputStreamWriter(gzip, StandardCharsets.UTF_8)
 

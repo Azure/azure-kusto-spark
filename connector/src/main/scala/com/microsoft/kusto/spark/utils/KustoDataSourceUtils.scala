@@ -597,26 +597,35 @@ object KustoDataSourceUtils {
       maybeSparkIngestionProperties)
 
     val enableIngestV2 = parameters
-      .getOrElse(KustoDebugOptions.KUSTO_ENABLE_INGEST_V2, "false")
-      .trim
-      .toBoolean
+      .get(KustoDebugOptions.KUSTO_ENABLE_INGEST_V2)
+      .flatMap(Option(_))
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .exists(_.toBoolean)
+    val ingestV2Applies = enableIngestV2 && writeMode != WriteMode.KustoStreaming
 
-    val storageTokenProviderClasspath =
-      parameters.getOrElse(KustoSinkOptions.KUSTO_STORAGE_TOKEN_PROVIDER_CLASSPATH, "").trim
+    // The ingest-v2 options are not read at all when ingest-v2 cannot be used.
     val storageTokenProvider: Option[StorageTokenProvider] =
-      if (enableIngestV2 && writeMode != WriteMode.KustoStreaming && storageTokenProviderClasspath.nonEmpty) {
-        Some(
-          new com.microsoft.kusto.spark.datasink.v2.LazyStorageTokenProvider(
-            storageTokenProviderClasspath,
-            parameters))
+      if (ingestV2Applies) {
+        parameters
+          .get(KustoSinkOptions.KUSTO_STORAGE_TOKEN_PROVIDER_CLASSPATH)
+          .flatMap(Option(_))
+          .map(_.trim)
+          .filter(_.nonEmpty)
+          .map(new com.microsoft.kusto.spark.datasink.v2.LazyStorageTokenProvider(_, parameters))
       } else {
         None
       }
 
-    val ingestionFormat = parseIngestionFormat(
-      parameters.get(KustoSinkOptions.KUSTO_INGESTION_FORMAT),
-      parameters.getOrElse(DateTimeUtils.TIMEZONE_OPTION, "UTC"),
-      ingestV2Applies = enableIngestV2 && writeMode != WriteMode.KustoStreaming)
+    val ingestionFormat =
+      if (ingestV2Applies) {
+        parseIngestionFormat(
+          parameters.get(KustoSinkOptions.KUSTO_INGESTION_FORMAT).flatMap(Option(_)),
+          parameters.getOrElse(DateTimeUtils.TIMEZONE_OPTION, "UTC"),
+          ingestV2Applies = true)
+      } else {
+        IngestionFormat.CSV
+      }
 
     val writeOptions = WriteOptions(
       pollingOnDriver,

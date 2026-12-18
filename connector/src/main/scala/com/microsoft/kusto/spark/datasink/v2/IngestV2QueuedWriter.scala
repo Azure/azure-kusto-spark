@@ -13,12 +13,12 @@ import com.microsoft.azure.kusto.ingest.v2.source.{BlobSource, CompressionType}
 import com.microsoft.azure.storage.OperationContext
 import com.microsoft.azure.storage.blob.{BlobRequestOptions, CloudBlockBlob}
 import com.microsoft.kusto.spark.datasink.{
-  CountingWriter,
   IngestionFormat,
   RowCSVWriterUtils,
   StorageTokenProvider,
   WriteMode,
-  WriteOptions
+  WriteOptions,
+  Writer
 }
 import com.microsoft.kusto.spark.utils.{
   KustoConstants => KCONST,
@@ -29,7 +29,7 @@ import org.apache.spark.TaskContext
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.types.StructType
 
-import java.io.{BufferedWriter, OutputStream, OutputStreamWriter}
+import java.io.{BufferedWriter, CharArrayWriter, OutputStream, OutputStreamWriter}
 import java.net.{URI, URLDecoder}
 import java.nio.charset.StandardCharsets
 import java.time.format.DateTimeFormatter
@@ -71,6 +71,7 @@ object IngestV2QueuedWriter {
       targets: UploadTargets,
       maxBlobsPerBatch: Int,
       maxBlobSizeBytes: Long,
+      maxDataSizeBytes: Long,
       writeOptions: WriteOptions,
       batchIdForTracing: String,
       configSource: IngestionConfigSource): List[IngestV2SubmittedOperation] = {
@@ -92,7 +93,6 @@ object IngestV2QueuedWriter {
     val pendingFull = ListBuffer[String]()
     val operations = ListBuffer[IngestV2SubmittedOperation]()
     var blobNumber = 0
-    var current: Option[V2BlobWriteResource] = None
 
     def batchLimit(): Int = currentBatchLimit(maxBlobsPerBatch, configSource)
 
@@ -105,37 +105,26 @@ object IngestV2QueuedWriter {
       }
     }
 
-    def seal(): Option[String] = current.map { blob =>
-      blob.close()
-      current = None
+    def newBlob(): V2BlobWriteResource = {
+      val name =
+        s"${blobNamePrefix}_${UUID.randomUUID()}_${partitionId}_${blobNumber}_" +
+          s"${formatter.format(Instant.now())}_spark.csv.gz"
       blobNumber += 1
-      blob.blobUrl
+      target.newBlob(name)
     }
 
-    try {
-      for (row <- rows) {
-        val blob = current.getOrElse {
-          val name =
-            s"${blobNamePrefix}_${UUID.randomUUID()}_${partitionId}_${blobNumber}_" +
-              s"${formatter.format(Instant.now())}_spark.csv.gz"
-          val created = target.newBlob(name)
-          current = Some(created)
-          created
-        }
-        RowCSVWriterUtils.writeRowAsCSV(row, schema, timeZone, blob.csvWriter)
-        if (blob.csvWriter.getCounter >= maxBlobSizeBytes) {
-          seal().foreach(pendingFull += _)
-          if (pendingFull.size >= batchLimit()) submitFull()
-        }
-      }
-      submitFull()
-      seal().foreach(last =>
-        operations += submit(queuedClient, database, table, List(last), props))
-    } catch {
-      case e: Throwable =>
-        current.foreach(_.abort())
-        throw e
+    val last = writeBlobs(
+      rows,
+      (row: InternalRow, writer: Writer) =>
+        RowCSVWriterUtils.writeRowAsCSV(row, schema, timeZone, writer),
+      maxBlobSizeBytes,
+      maxDataSizeBytes,
+      newBlob _,
+      submitFull _) { full =>
+      pendingFull += full
+      if (pendingFull.size >= batchLimit()) submitFull()
     }
+    last.foreach(blob => operations += submit(queuedClient, database, table, List(blob), props))
 
     KDSU.logInfo(
       myName,
@@ -145,18 +134,74 @@ object IngestV2QueuedWriter {
     operations.toList
   }
 
+  /** Rows longer than this (in characters) are not kept in memory, but written out twice. */
+  private[v2] val MaxBufferedRowChars: Int = 1 << 20
+
+  /**
+   * Writes the rows as CSV into blobs from `newBlob`. A blob is closed and passed to `full` once
+   * it reaches `maxBlobSizeBytes`, or before a row would take it past `maxDataSizeBytes` (the
+   * service's limit on the uncompressed size). `beforeLast` runs before the last, partly filled
+   * blob is closed, so if it fails that blob is discarded; its URL is returned.
+   */
+  private[v2] def writeBlobs[T](
+      rows: Iterator[T],
+      writeRow: (T, Writer) => Unit,
+      maxBlobSizeBytes: Long,
+      maxDataSizeBytes: Long,
+      newBlob: () => V2BlobWriteResource,
+      beforeLast: () => Unit,
+      maxBufferedRowChars: Int = MaxBufferedRowChars)(full: String => Unit): Option[String] = {
+    var current: Option[V2BlobWriteResource] = None
+
+    def seal(): Option[String] = current.map { blob =>
+      blob.close()
+      current = None
+      blob.blobUrl
+    }
+
+    // Each row is written here first, so its UTF-8 size is known before it is added to a blob.
+    // A row too long to keep is only counted, then written again straight into the blob.
+    val rowChars = new BoundedCharBuffer(maxBufferedRowChars)
+    val rowWriter = new Utf8CountingWriter(rowChars)
+    try {
+      for (row <- rows) {
+        rowChars.reset()
+        rowWriter.resetCounter()
+        writeRow(row, rowWriter)
+        val rowBytes = rowWriter.getCounter
+        if (rowBytes > maxDataSizeBytes)
+          throw new RowTooLargeException(rowBytes, maxDataSizeBytes)
+        if (current.exists(_.bytesWritten + rowBytes > maxDataSizeBytes)) seal().foreach(full)
+        val blob = current.getOrElse {
+          val created = newBlob()
+          current = Some(created)
+          created
+        }
+        if (rowChars.overflowed) {
+          blob.append(out => writeRow(row, new Utf8CountingWriter(out)), rowBytes)
+        } else {
+          blob.append(rowChars.writeTo, rowBytes)
+        }
+        if (blob.bytesWritten >= maxBlobSizeBytes) seal().foreach(full)
+      }
+      beforeLast()
+      seal()
+    } catch {
+      case e: Throwable =>
+        current.foreach(_.abort())
+        throw e
+    }
+  }
+
   /**
    * Submits blobs that are already uploaded. The SDK does not retry, so the connector resends the
-   * submission (with the same blobs and source ids), within at most 5 attempts in total:
-   *   - when the service certainly did not take it: throttling (429), service unavailable (503)
-   *     or a connection that could not be opened;
-   *   - once, when the outcome is unknown: the request timed out, or the connection failed before
-   *     the answer was read in full (even after a success status, if the rest was cut off). The
-   *     service may already have queued the blobs, so this can duplicate data. The existing path
-   *     also resends a queue message whose post failed. Without the resend the task fails, and
-   *     Spark may rerun it (if its retry settings allow), which writes the rows again too.
-   *     Certificate failures are not resent. An answer read in full (other than 429/503 without
-   *     an operation id) is not resent, and nothing is resent once the task is cancelled.
+   * submission (with the same blobs and source ids), within at most 5 attempts in total, only
+   * when the service certainly did not take it: throttling (429) or service unavailable (503)
+   * without an operation id, or a connection that could not be opened. When the outcome is
+   * unknown (the request timed out, or the connection failed before the answer was read in full),
+   * nothing is resent, because the service may already have queued the blobs and a resend would
+   * ingest them twice; the failure is reported instead. Nothing is resent once the task is
+   * cancelled.
    *
    * The operation id is required only when the operation is going to be awaited (tracking on).
    */
@@ -192,7 +237,6 @@ object IngestV2QueuedWriter {
   }
 
   private[v2] val MaxSubmitAttempts = 5
-  private[v2] val MaxUnansweredResends = 1
   private[v2] val SubmitRetryBaseMillis = 2000L
   private[v2] val SubmitRetryMaxMillis = 30000L
   private val StatusInMessage = """Status: (\d{3})""".r.unanchored
@@ -203,26 +247,20 @@ object IngestV2QueuedWriter {
       target: String,
       sleep: Long => Unit = Thread.sleep)(call: Long => T): T = {
     var attempt = 1
-    var unansweredResends = 0
     while (true) {
       val left = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
       try return call(math.max(1L, left))
       catch {
         case e: Exception
-            if attempt < MaxSubmitAttempts && !isCancelled(e) && (isSafeToResubmit(e) ||
-              (unansweredResends < MaxUnansweredResends && isUnanswered(e))) =>
-          val unanswered = !isSafeToResubmit(e)
+            if attempt < MaxSubmitAttempts && !isCancelled(e) && isSafeToResubmit(e) =>
           val cap = math.min(SubmitRetryMaxMillis, SubmitRetryBaseMillis << (attempt - 1))
           val wait = java.util.concurrent.ThreadLocalRandom.current().nextLong(cap / 2, cap + 1)
           val remaining = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
           if (wait >= remaining) throw e
-          if (unanswered) unansweredResends += 1
           KDSU.logWarn(
             myName,
             s"Submitting blobs to '$target' failed (attempt $attempt of $MaxSubmitAttempts), " +
-              (if (unanswered)
-                 "the outcome is unknown, so the service may have taken them; resending once"
-               else "retrying") + s" in ${wait}ms: ${IngestV2Redaction.describe(e)}")
+              s"retrying in ${wait}ms: ${IngestV2Redaction.describe(e)}")
           sleep(wait)
           if (isCancelled(e) || System.nanoTime() >= deadlineNanos) throw e
           attempt += 1
@@ -255,26 +293,6 @@ object IngestV2QueuedWriter {
     case _ =>
       causes(e).exists {
         case _: java.net.ConnectException | _: java.net.UnknownHostException => true
-        case _ => false
-      }
-  }
-
-  /**
-   * True when the outcome of the request is unknown: the SDK request timed out or the connection
-   * failed before the answer was read in full (any I/O error; the SDK reports the answers it
-   * reads as [[IngestException]]). The service may still have taken the request. The connector's
-   * own deadline (a `TimeoutException`), task cancellation and certificate failures (which will
-   * not go away) are not included.
-   */
-  private[v2] def isUnanswered(e: Throwable): Boolean = e match {
-    case _: IngestException => false
-    case _ =>
-      val chain = causes(e)
-      !isCancelled(e) && chain.exists(_.isInstanceOf[java.io.IOException]) &&
-      !chain.exists {
-        case _: java.security.cert.CertificateException |
-            _: javax.net.ssl.SSLPeerUnverifiedException =>
-          true
         case _ => false
       }
   }
@@ -490,7 +508,16 @@ private[v2] final case class V2BlobWriteResource(target: OutputStream, blobUrl: 
     new BufferedWriter(
       new OutputStreamWriter(gzip, StandardCharsets.UTF_8),
       1000 * KCONST.DefaultBufferSize)
-  val csvWriter: CountingWriter = CountingWriter(buffer)
+  private var written = 0L
+
+  /** The uncompressed UTF-8 size of the CSV written so far. */
+  def bytesWritten: Long = written
+
+  /** Adds one row, written as CSV by `write`, whose UTF-8 size is `bytes`. */
+  def append(write: java.io.Writer => Unit, bytes: Long): Unit = {
+    write(buffer)
+    written += bytes
+  }
 
   /** Flushes and commits the blob. */
   def close(): Unit = buffer.close()
@@ -533,4 +560,102 @@ private[v2] object SasExpiry {
 private[v2] final class ReleasableGzipOutputStream(target: OutputStream)
     extends GZIPOutputStream(target) {
   def release(): Unit = `def`.end()
+}
+
+/**
+ * Writes CSV like [[com.microsoft.kusto.spark.datasink.CountingWriter]], but counts the UTF-8
+ * bytes the text takes (not the characters), including text written unescaped.
+ */
+private[v2] final class Utf8CountingWriter(val out: java.io.Writer) extends Writer {
+  private var bytes = 0L
+
+  private def count(c: Char): Unit =
+    bytes += (if (c < 0x80) 1 else if (c < 0x800 || Character.isSurrogate(c)) 2 else 3)
+
+  private def count(str: String): Unit = {
+    var i = 0
+    while (i < str.length) {
+      count(str.charAt(i))
+      i += 1
+    }
+  }
+
+  override def write(c: Char): Unit = {
+    out.write(c)
+    count(c)
+  }
+
+  override def write(str: String): Unit = {
+    out.write(str)
+    count(str)
+  }
+
+  override def writeStringField(str: String): Unit = {
+    if (str.nonEmpty) {
+      out.write('"')
+      bytes += 2
+      var i = 0
+      while (i < str.length) {
+        val c = str.charAt(i)
+        if (c == '"') {
+          out.write("\"\"")
+          bytes += 2
+        } else {
+          out.write(c)
+          count(c)
+        }
+        i += 1
+      }
+      out.write('"')
+    }
+  }
+
+  override def writeUnescaped(str: String): Unit = write(str)
+
+  override def newLine(): Unit = write(newLineSep)
+
+  override def getCounter: Long = bytes
+
+  override def resetCounter(): Unit = bytes = 0L
+}
+
+/** A single row is larger than the service accepts in one blob; retrying cannot help. */
+private[kusto] final class RowTooLargeException(rowBytes: Long, limit: Long)
+    extends IllegalArgumentException(
+      s"A row of $rowBytes bytes (as CSV) is larger than the service's limit of $limit bytes " +
+        "per blob")
+
+/** Keeps up to `limit` characters; once more are written it keeps none and reports overflow. */
+private[v2] final class BoundedCharBuffer(limit: Int) extends java.io.Writer {
+  private val chars = new CharArrayWriter()
+  private var overflow = false
+
+  def overflowed: Boolean = overflow
+
+  def reset(): Unit = {
+    chars.reset()
+    overflow = false
+  }
+
+  def writeTo(out: java.io.Writer): Unit = chars.writeTo(out)
+
+  private def fits(len: Int): Boolean = {
+    if (!overflow && chars.size() + len > limit) {
+      overflow = true
+      chars.reset()
+    }
+    !overflow
+  }
+
+  override def write(c: Int): Unit = if (fits(1)) chars.write(c)
+
+  override def write(cbuf: Array[Char], off: Int, len: Int): Unit =
+    if (fits(len)) chars.write(cbuf, off, len)
+
+  override def write(str: String, off: Int, len: Int): Unit =
+    if (fits(len)) chars.write(str, off, len)
+
+  override def flush(): Unit = ()
+
+  override def close(): Unit = ()
 }

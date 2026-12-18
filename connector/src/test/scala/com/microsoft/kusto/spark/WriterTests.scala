@@ -215,18 +215,21 @@ class WriterTests extends AnyFlatSpec with Matchers {
     def fail(message: String): () => Unit = () => throw new IllegalStateException(message)
     for (onDriver <- Seq(true, false)) {
       val cleanupCalls = new java.util.concurrent.atomic.AtomicInteger()
+      var moveStarted = false
       val protectError = intercept[Exception] {
         withFinalizationCleanup {
           protectAndMoveExtents(context, onDriver)(
             fail("alter failed"),
             fail("alter failed"),
             fail("move must not run"),
-            fail("move must not run"))
+            fail("move must not run"),
+            () => moveStarted = true)
         } { _ => cleanupCalls.incrementAndGet(); () }
       }
       protectError shouldNot be(an[UncertainCommitException])
       protectError.getMessage should include("alter failed")
       cleanupCalls.get() shouldBe 1
+      moveStarted shouldBe false
 
       val moveError = intercept[UncertainCommitException] {
         withFinalizationCleanup {
@@ -234,11 +237,13 @@ class WriterTests extends AnyFlatSpec with Matchers {
             () => (),
             () => (),
             fail("move failed"),
-            fail("move failed"))
+            fail("move failed"),
+            () => moveStarted = true)
         } { _ => cleanupCalls.incrementAndGet(); () }
       }
       moveError.getMessage should include("Do not retry")
       cleanupCalls.get() shouldBe 1
+      moveStarted shouldBe true
     }
   }
 

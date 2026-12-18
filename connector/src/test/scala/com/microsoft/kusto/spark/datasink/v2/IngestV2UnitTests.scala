@@ -29,6 +29,7 @@ import java.nio.charset.StandardCharsets
 import java.time.{Duration, Instant, OffsetDateTime, ZoneOffset}
 import java.util.Base64
 import java.util.concurrent.{Callable, CountDownLatch, TimeUnit}
+import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration._
 import scala.collection.JavaConverters._
 
@@ -289,6 +290,18 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       KustoDebugOptions.KUSTO_ENABLE_INGEST_V2 -> "true",
       KustoSinkOptions.KUSTO_STORAGE_TOKEN_PROVIDER_CLASSPATH -> "missing.StorageTokenProvider")
     KustoDataSourceUtils.parseSinkParameters(base).writeOptions.storageTokenProvider shouldBe None
+    // With ingest-v2 off (or the flag present but null), its options are ignored as before.
+    for (flag <- Seq("false", null)) {
+      val off = KustoDataSourceUtils
+        .parseSinkParameters(
+          base - KustoSinkOptions.KUSTO_WRITE_MODE +
+            (KustoDebugOptions.KUSTO_ENABLE_INGEST_V2 -> flag) +
+            (KustoSinkOptions.KUSTO_INGESTION_FORMAT -> "avro"))
+        .writeOptions
+      off.enableIngestV2 shouldBe false
+      off.storageTokenProvider shouldBe None
+      off.ingestionFormat shouldBe IngestionFormat.CSV
+    }
     IngestV2WriterOrchestrator
       .plan(coordinates, auth, options(tokenProvider = Some(missing)), config())
       .isRight shouldBe true
@@ -761,6 +774,90 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       .isRight shouldBe true
   }
 
+  "Utf8CountingWriter" should "count the UTF-8 bytes of a row, including nested values" in {
+    import org.apache.spark.sql.catalyst.InternalRow
+    import org.apache.spark.sql.catalyst.util.GenericArrayData
+    import org.apache.spark.sql.types.ArrayType
+    import org.apache.spark.unsafe.types.UTF8String
+    val out = new java.io.CharArrayWriter()
+    val writer = new Utf8CountingWriter(out)
+    writer.write('é')
+    writer.write("日本")
+    writer.writeStringField("a\"b😀")
+    writer.writeUnescaped("{\"k\":\"ü\"}")
+    writer.newLine()
+    val schema =
+      StructType(Seq(StructField("s", StringType), StructField("a", ArrayType(StringType))))
+    val row = InternalRow(
+      UTF8String.fromString("ça \"va\" 😀"),
+      new GenericArrayData(Array[Any](UTF8String.fromString("ñ"), UTF8String.fromString("€"))))
+    RowCSVWriterUtils.writeRowAsCSV(row, schema, java.time.ZoneOffset.UTC, writer)
+    writer.getCounter shouldBe out.toString.getBytes(StandardCharsets.UTF_8).length
+  }
+
+  "IngestV2QueuedWriter.writeBlobs" should "keep every blob within the service's size limit" in {
+    val streams = ListBuffer[(String, java.io.ByteArrayOutputStream)]()
+    def newBlob(): V2BlobWriteResource = {
+      val stream = new java.io.ByteArrayOutputStream()
+      streams += (s"blob${streams.size}" -> stream)
+      V2BlobWriteResource(stream, s"blob${streams.size - 1}")
+    }
+    def content(url: String): String = {
+      val bytes = streams.find(_._1 == url).get._2.toByteArray
+      new String(
+        new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(bytes)).readAllBytes(),
+        StandardCharsets.UTF_8)
+    }
+    val write = (row: String, w: Writer) => w.write(row + "\n")
+    def writeBlobs(rows: Seq[String], soft: Long, hard: Long, buffered: Int = 1 << 20)(
+        beforeLast: () => Unit = () => ())(full: String => Unit) =
+      IngestV2QueuedWriter.writeBlobs(
+        rows.iterator,
+        write,
+        soft,
+        hard,
+        newBlob _,
+        beforeLast,
+        buffered)(full)
+    // Each row is 3 characters but 5 UTF-8 bytes, so only two rows fit in 12 bytes.
+    val rows = Seq("éé", "üü", "ññ", "çç", "àà")
+    val full = ListBuffer[String]()
+    for (buffered <- Seq(1 << 20, 2)) {
+      // With a 2-character buffer every row is counted first and then written out again.
+      streams.clear(); full.clear()
+      val last = writeBlobs(rows, 12L, 12L, buffered)()(full += _)
+      full.toList shouldBe List("blob0", "blob1")
+      last shouldBe Some("blob2")
+      (full :+ last.get).map(content).mkString shouldBe rows.map(_ + "\n").mkString
+      (full :+ last.get).map(content(_).getBytes(StandardCharsets.UTF_8).length) shouldBe
+        List(10, 10, 5)
+    }
+
+    // The soft limit seals a blob as soon as it is reached.
+    streams.clear(); full.clear()
+    writeBlobs(rows, 5L, 12L)()(full += _) shouldBe None
+    full should have size 5
+
+    // If the pending submissions fail, the last blob is discarded, not left behind complete.
+    streams.clear(); full.clear()
+    an[IllegalStateException] should be thrownBy
+      writeBlobs(rows.take(3), 12L, 12L)(() => throw new IllegalStateException("submit"))(
+        full += _)
+    full.toList shouldBe List("blob0")
+    streams.map(_._1).toList shouldBe List("blob0", "blob1")
+    an[java.io.EOFException] should be thrownBy content("blob1")
+
+    // A single row above the limit fails the write, and the write does not fall back.
+    streams.clear(); full.clear()
+    val error = intercept[RowTooLargeException] {
+      writeBlobs(Seq("ab", "x" * 20), 100L, 12L, buffered = 4)()(full += _)
+    }
+    error.getMessage should include("21 bytes")
+    full shouldBe empty
+    IngestV2WriterOrchestrator.permitsFallback(
+      new org.apache.spark.SparkException("Job aborted", error)) shouldBe false
+  }
+
   "IngestV2ParquetWriter.tooLarge" should "reject a file above the service limit before submitting" in {
     IngestV2ParquetWriter.tooLarge(Seq("a" -> 10L, "b" -> 100L), 100L) shouldBe None
     IngestV2ParquetWriter.tooLarge(Seq("a" -> 10L, "b" -> 101L), 100L).get should
@@ -797,82 +894,48 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     isSafeToResubmit(new java.util.concurrent.TimeoutException()) shouldBe false
   }
 
-  it should "recognise a submit that got no answer" in {
-    import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
-    import IngestV2QueuedWriter.isUnanswered
-    isUnanswered(
-      new io.ktor.client.plugins.HttpRequestTimeoutException("https://dm", 60000L, null)) shouldBe
-      true
-    isUnanswered(
-      new java.io.IOException(
-        "HTTP/1.1 header parser received no bytes",
-        new java.io.EOFException())) shouldBe true
-    isUnanswered(new java.net.SocketTimeoutException("read")) shouldBe true
-    isUnanswered(new RuntimeException(new java.net.SocketException("Connection reset"))) shouldBe
-      true
-    // The service answered, the connector's own deadline passed, or the task was cancelled.
-    isUnanswered(
-      new IngestException("Failed. Status: 500, Body: {}", null, null, null, null)) shouldBe
-      false
-    isUnanswered(new java.util.concurrent.TimeoutException()) shouldBe false
-    isUnanswered(new IllegalStateException("bad request")) shouldBe false
-    isUnanswered(new java.io.IOException(new InterruptedException())) shouldBe false
-    isUnanswered(new java.nio.channels.ClosedByInterruptException()) shouldBe false
-  }
-
-  it should "resend a submit that got no answer only once" in {
+  it should "not resend a submit that got no answer" in {
     import IngestV2QueuedWriter.withSubmitRetries
     val noAnswer = new java.io.IOException("header parser received no bytes")
     def deadline(seconds: Long) = System.nanoTime() + Duration.ofSeconds(seconds).toNanos
 
     var calls = 0
-    withSubmitRetries(deadline(600), "t", _ => ()) { _ =>
-      calls += 1
-      if (calls == 1) throw noAnswer else "ok"
-    } shouldBe "ok"
-    calls shouldBe 2
-
-    calls = 0
     the[java.io.IOException] thrownBy withSubmitRetries(deadline(600), "t", _ => ()) { _ =>
       calls += 1
       throw noAnswer
     } shouldBe noAnswer
-    calls shouldBe 2
+    calls shouldBe 1
 
-    // Errors that cannot have been accepted are still retried after the single resend.
-    calls = 0
-    withSubmitRetries(deadline(600), "t", _ => ()) { _ =>
-      calls += 1
-      calls match {
-        case 1 => throw noAnswer
-        case 2 | 3 => throw new java.net.ConnectException("refused")
-        case _ => "ok"
+    for (unknown <- Seq(
+        new java.net.SocketTimeoutException("read"),
+        new RuntimeException(new java.net.SocketException("Connection reset")),
+        new io.ktor.client.plugins.HttpRequestTimeoutException("https://dm", 60000L, null))) {
+      calls = 0
+      an[Exception] should be thrownBy withSubmitRetries(deadline(600), "t", _ => ()) { _ =>
+        calls += 1
+        throw unknown
       }
-    } shouldBe "ok"
-    calls shouldBe 4
+      calls shouldBe 1
+    }
 
-    // The resend counts towards the 5 attempts.
+    // Errors that cannot have been accepted are retried, but an unknown outcome still ends it.
     calls = 0
     the[java.io.IOException] thrownBy withSubmitRetries(deadline(600), "t", _ => ()) { _ =>
       calls += 1
-      if (calls < IngestV2QueuedWriter.MaxSubmitAttempts) {
-        throw new java.net.ConnectException("refused")
-      }
+      if (calls == 1) throw new java.net.ConnectException("refused")
       throw noAnswer
     } shouldBe noAnswer
-    calls shouldBe IngestV2QueuedWriter.MaxSubmitAttempts
+    calls shouldBe 2
   }
 
   it should "not resend a submit that failed on the server certificate" in {
-    import IngestV2QueuedWriter.{isSafeToResubmit, isUnanswered}
+    import IngestV2QueuedWriter.isSafeToResubmit
     val untrusted = new javax.net.ssl.SSLHandshakeException("PKIX path building failed")
     untrusted.initCause(new java.security.cert.CertificateException("unable to find valid path"))
     val unverified = new java.io.IOException(new javax.net.ssl.SSLPeerUnverifiedException("peer"))
     for (e <- Seq(untrusted, unverified)) {
-      isUnanswered(e) shouldBe false
       isSafeToResubmit(e) shouldBe false
     }
-    isUnanswered(new javax.net.ssl.SSLHandshakeException("Remote host terminated")) shouldBe true
   }
 
   it should "not resend once the task is cancelled or the deadline passed during the wait" in {
@@ -908,7 +971,7 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     calls shouldBe 1
   }
 
-  it should "resend a real SDK submit once when the connection drops without an answer" in {
+  it should "not resend a real SDK submit when the connection drops without an answer" in {
     import com.azure.core.credential.{AccessToken, TokenCredential, TokenRequestContext}
     import com.microsoft.azure.kusto.ingest.v2.builders.QueuedIngestClientBuilder
     import com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException
@@ -982,24 +1045,21 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       }
     }
 
-    val sourceId = """"sourceId"\s*:\s*"([^"]+)"""".r
-    def ids(posts: Seq[String]) = posts.flatMap(p => sourceId.findFirstMatchIn(p).map(_.group(1)))
-
     // The JDK client reports a connection closed without an answer as "header parser received
-    // no bytes", as seen against Fabric. The resend carries the same source id.
+    // no bytes", as seen against Fabric. The service may have queued the blobs, so it is not
+    // resent.
     val (dropped, droppedPosts) = run("drop", "ok")
-    dropped shouldBe Right("op1")
-    droppedPosts should have size 2
-    ids(droppedPosts).distinct should have size 1
+    dropped.isLeft shouldBe true
+    droppedPosts should have size 1
 
-    // An answer that is cut off is also an unknown outcome and is resent once.
+    // An answer that is cut off is also an unknown outcome.
     val (cut, cutPosts) = run("cut", "ok")
-    cut shouldBe Right("op1")
-    cutPosts should have size 2
+    cut.isLeft shouldBe true
+    cutPosts should have size 1
 
-    val (twice, twicePosts) = run("drop", "drop", "ok")
-    twice.left.toOption.get shouldBe a[java.io.IOException]
-    twicePosts should have size 2
+    val (ok, okPosts) = run("ok")
+    ok shouldBe Right("op1")
+    okPosts should have size 1
 
     val (failed, failedPosts) = run("500")
     failed.left.toOption.get shouldBe an[IngestException]

@@ -150,4 +150,226 @@ final case class WriteOptions(
     kustoCustomDebugWriteOptions: KustoCustomDebugWriteOptions,
     enableIngestV2: Boolean = false,
     ingestionFormat: IngestionFormat = IngestionFormat.CSV,
-    storageTokenProvider: Option[StorageTokenProvider] = None)
+    storageTokenProvider: Option[StorageTokenProvider] = None) {
+
+  // Releases before ingest-v2 had only the first 16 fields. The members below keep their JVM
+  // signatures so that code compiled against those releases still links.
+
+  def this(
+      pollingOnDriver: Boolean,
+      tableCreateOptions: SinkTableCreationMode,
+      isAsync: Boolean,
+      writeResultLimit: String,
+      timeZone: String,
+      timeout: FiniteDuration,
+      maybeSparkIngestionProperties: Option[SparkIngestionProperties],
+      batchLimit: Int,
+      requestId: String,
+      autoCleanupTime: FiniteDuration,
+      adjustSchema: SchemaAdjustmentMode,
+      writeMode: WriteMode,
+      userTempTableName: Option[String],
+      streamIngestUncompressedMaxSize: Int,
+      maybeIngestionBlobStorage: Option[Array[IngestionStorageParameters]],
+      kustoCustomDebugWriteOptions: KustoCustomDebugWriteOptions) =
+    this(
+      pollingOnDriver,
+      tableCreateOptions,
+      isAsync,
+      writeResultLimit,
+      timeZone,
+      timeout,
+      maybeSparkIngestionProperties,
+      batchLimit,
+      requestId,
+      autoCleanupTime,
+      adjustSchema,
+      writeMode,
+      userTempTableName,
+      streamIngestUncompressedMaxSize,
+      maybeIngestionBlobStorage,
+      kustoCustomDebugWriteOptions,
+      false,
+      IngestionFormat.CSV,
+      None)
+
+  def copy(
+      pollingOnDriver: Boolean = this.pollingOnDriver,
+      tableCreateOptions: SinkTableCreationMode = this.tableCreateOptions,
+      isAsync: Boolean = this.isAsync,
+      writeResultLimit: String = this.writeResultLimit,
+      timeZone: String = this.timeZone,
+      timeout: FiniteDuration = this.timeout,
+      maybeSparkIngestionProperties: Option[SparkIngestionProperties] =
+        this.maybeSparkIngestionProperties,
+      batchLimit: Int = this.batchLimit,
+      requestId: String = this.requestId,
+      autoCleanupTime: FiniteDuration = this.autoCleanupTime,
+      adjustSchema: SchemaAdjustmentMode = this.adjustSchema,
+      writeMode: WriteMode = this.writeMode,
+      userTempTableName: Option[String] = this.userTempTableName,
+      streamIngestUncompressedMaxSize: Int = this.streamIngestUncompressedMaxSize,
+      maybeIngestionBlobStorage: Option[Array[IngestionStorageParameters]] =
+        this.maybeIngestionBlobStorage,
+      kustoCustomDebugWriteOptions: KustoCustomDebugWriteOptions =
+        this.kustoCustomDebugWriteOptions,
+      enableIngestV2: Boolean = this.enableIngestV2,
+      ingestionFormat: IngestionFormat = this.ingestionFormat,
+      storageTokenProvider: Option[StorageTokenProvider] = this.storageTokenProvider)
+      : WriteOptions =
+    new WriteOptions(
+      pollingOnDriver,
+      tableCreateOptions,
+      isAsync,
+      writeResultLimit,
+      timeZone,
+      timeout,
+      maybeSparkIngestionProperties,
+      batchLimit,
+      requestId,
+      autoCleanupTime,
+      adjustSchema,
+      writeMode,
+      userTempTableName,
+      streamIngestUncompressedMaxSize,
+      maybeIngestionBlobStorage,
+      kustoCustomDebugWriteOptions,
+      enableIngestV2,
+      ingestionFormat,
+      storageTokenProvider)
+
+  def copy(
+      pollingOnDriver: Boolean,
+      tableCreateOptions: SinkTableCreationMode,
+      isAsync: Boolean,
+      writeResultLimit: String,
+      timeZone: String,
+      timeout: FiniteDuration,
+      maybeSparkIngestionProperties: Option[SparkIngestionProperties],
+      batchLimit: Int,
+      requestId: String,
+      autoCleanupTime: FiniteDuration,
+      adjustSchema: SchemaAdjustmentMode,
+      writeMode: WriteMode,
+      userTempTableName: Option[String],
+      streamIngestUncompressedMaxSize: Int,
+      maybeIngestionBlobStorage: Option[Array[IngestionStorageParameters]],
+      kustoCustomDebugWriteOptions: KustoCustomDebugWriteOptions): WriteOptions =
+    new WriteOptions(
+      pollingOnDriver,
+      tableCreateOptions,
+      isAsync,
+      writeResultLimit,
+      timeZone,
+      timeout,
+      maybeSparkIngestionProperties,
+      batchLimit,
+      requestId,
+      autoCleanupTime,
+      adjustSchema,
+      writeMode,
+      userTempTableName,
+      streamIngestUncompressedMaxSize,
+      maybeIngestionBlobStorage,
+      kustoCustomDebugWriteOptions,
+      enableIngestV2,
+      ingestionFormat,
+      storageTokenProvider)
+}
+
+object WriteOptions
+    extends scala.runtime.AbstractFunction16[
+      Boolean,
+      SinkTableCreationMode,
+      Boolean,
+      String,
+      String,
+      FiniteDuration,
+      Option[SparkIngestionProperties],
+      Int,
+      String,
+      FiniteDuration,
+      SchemaAdjustmentMode,
+      WriteMode,
+      Option[String],
+      Int,
+      Option[Array[IngestionStorageParameters]],
+      KustoCustomDebugWriteOptions,
+      WriteOptions]
+    with Serializable {
+
+  override def toString: String = "WriteOptions"
+
+  def apply(
+      pollingOnDriver: Boolean,
+      tableCreateOptions: SinkTableCreationMode,
+      isAsync: Boolean,
+      writeResultLimit: String,
+      timeZone: String,
+      timeout: FiniteDuration,
+      maybeSparkIngestionProperties: Option[SparkIngestionProperties],
+      batchLimit: Int,
+      requestId: String,
+      autoCleanupTime: FiniteDuration,
+      adjustSchema: SchemaAdjustmentMode,
+      writeMode: WriteMode,
+      userTempTableName: Option[String],
+      streamIngestUncompressedMaxSize: Int,
+      maybeIngestionBlobStorage: Option[Array[IngestionStorageParameters]],
+      kustoCustomDebugWriteOptions: KustoCustomDebugWriteOptions): WriteOptions =
+    new WriteOptions(
+      pollingOnDriver,
+      tableCreateOptions,
+      isAsync,
+      writeResultLimit,
+      timeZone,
+      timeout,
+      maybeSparkIngestionProperties,
+      batchLimit,
+      requestId,
+      autoCleanupTime,
+      adjustSchema,
+      writeMode,
+      userTempTableName,
+      streamIngestUncompressedMaxSize,
+      maybeIngestionBlobStorage,
+      kustoCustomDebugWriteOptions)
+
+  def unapply(options: WriteOptions): Option[(
+      Boolean,
+      SinkTableCreationMode,
+      Boolean,
+      String,
+      String,
+      FiniteDuration,
+      Option[SparkIngestionProperties],
+      Int,
+      String,
+      FiniteDuration,
+      SchemaAdjustmentMode,
+      WriteMode,
+      Option[String],
+      Int,
+      Option[Array[IngestionStorageParameters]],
+      KustoCustomDebugWriteOptions)] =
+    if (options == null) None
+    else
+      Some(
+        (
+          options.pollingOnDriver,
+          options.tableCreateOptions,
+          options.isAsync,
+          options.writeResultLimit,
+          options.timeZone,
+          options.timeout,
+          options.maybeSparkIngestionProperties,
+          options.batchLimit,
+          options.requestId,
+          options.autoCleanupTime,
+          options.adjustSchema,
+          options.writeMode,
+          options.userTempTableName,
+          options.streamIngestUncompressedMaxSize,
+          options.maybeIngestionBlobStorage,
+          options.kustoCustomDebugWriteOptions))
+}

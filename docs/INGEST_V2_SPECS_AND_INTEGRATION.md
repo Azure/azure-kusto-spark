@@ -66,20 +66,21 @@ exactly as in the existing path. Only the "upload and ingest" step changes.
      in 4 MiB blocks with 4 parallel block uploads per blob.
    - A blob that reaches the size limit (`min(batchLimit MB, maxDataSize)`) is submitted with
      batching skipped, unless `disableFlushImmediately` is set; the last blob is batched normally.
-     This matches the existing path.
+     This matches the existing path. Sizes are counted in UTF-8 bytes of the uncompressed CSV
+     (what the service checks against `maxDataSize`), and a blob is closed before a row would take
+     it past `maxDataSize`. A single row larger than `maxDataSize` fails the write (without
+     falling back to the existing path, which cannot ingest it either).
    - Blobs are submitted with `/v1/rest/ingestion/queued` in groups of at most `maxBlobsPerBatch`
      (capped at 20, the service limit per request). The limit is read again before each submit,
      so a limit lowered by the service during the write is respected.
-   - A submit is retried (up to 5 attempts, jittered backoff, one 10-minute deadline) when it
-     cannot have been accepted: HTTP 429/503 without an operation id, or a connection failure.
-     Within those 5 attempts, a submit whose outcome is unknown (the request timed out, or the
-     connection failed before the answer was read in full, even after a success status) is
-     resent once with the same blobs and source ids. The service may already have taken it, so
-     this can duplicate data (reusing the source ids does not make the service skip duplicates); the existing path also resends a queue message whose post failed,
-     and without the resend the task fails and Spark may rerun it, if its retry settings allow.
-     Other errors, including certificate failures and any other answer read in full from the
-     service, fail the task, because the queued API is not idempotent. Nothing is resent once
-     the task is cancelled.
+   - A submit is retried (up to 5 attempts, jittered backoff, one 10-minute deadline) only when
+     it cannot have been accepted: HTTP 429/503 without an operation id, or a connection that
+     could not be opened. A submit whose outcome is unknown (the request timed out, or the
+     connection failed before the answer was read in full, even after a success status) is not
+     resent, because the service may already have taken it and a resend would ingest the rows
+     twice (reusing the source ids does not make the service skip duplicates). Such failures,
+     certificate failures and any other answer read in full from the service fail the task.
+     Nothing is resent once the task is cancelled.
 3. **Parquet (OneLake only).** Spark writes the DataFrame over `abfss` into a new folder
    `spark-ingest-v2/<requestId>/<uuid>` under the lake folder, then the files are submitted in
    groups. The shared Spark/Hadoop configuration is not changed. Timestamps are written as UTC
@@ -102,9 +103,14 @@ exactly as in the existing path. Only the "upload and ingest" step changes.
    A synchronous write waits at most `timeout` for the whole finish. When that wait ends, the
    finish keeps running in the background and still owns the staging table, so the outcome is
    uncertain: check the destination before retrying. If disabling merge fails, nothing has been
-   moved yet, so the write fails and the staging table is dropped, like the existing path. If the
-   move job fails or is canceled after it was started, the staging table is kept and the error
-   says the commit is uncertain.
+   moved yet, so the staging table is dropped (and the write may be redone on the existing path,
+   see below). If the move job fails or is canceled after it was started, the staging table is
+   kept and the error says the commit is uncertain.
+   When ingest-v2 fails during the write, the whole write is redone on the existing path only if
+   no data can reach the target table twice: nothing was moved yet, and either nothing was
+   submitted or the data went to the connector's own staging table (which is dropped first). It
+   is never redone after a cancel or interrupt, a timeout waiting for the configuration or for
+   the finish, an uncertain commit, or a row too large for the service.
    Cleanup failures are logged and never replace the original error. A staging table the user
    named (`tempTableName`) is kept after a failed write, like the existing path. Once the data
    has been moved, failing to drop the staging table is only logged and the write succeeds.
@@ -143,12 +149,10 @@ too, the ingest-v2 error is attached to it as a suppressed exception.
   behaviour; the fix for both paths is in #526.
 - **SAS tokens are never logged by the connector.** Container URLs are removed from its log
   lines and error messages (`IngestV2Redaction`), errors from Spark tasks are cleaned before they
-  reach Spark, and the storage library's own request logging is turned off for uploads (both
-  paths). `kusto-ingest-v2` 0.0.1-beta itself still logs the configuration (with SAS) at DEBUG
-  and quotes response bodies in some errors; the fix is in azure-kusto-java and needs a new SDK
-  release. In the shaded connector jar the SDK's logs currently go nowhere (its SLF4J finds no
-  logger), but that is accidental: do not enable DEBUG for `com.microsoft.azure.kusto.ingest.v2`
-  until the SDK is updated.
+  reach Spark, and the storage library's own request logging is turned off for ingest-v2
+  uploads (the existing path is unchanged). `kusto-ingest-v2` 0.0.2-beta logs only counts from
+  the configuration, not its container URLs. In the shaded connector jar the SDK's logs
+  currently go nowhere (its SLF4J finds no logger).
 - **Token audience.** The SDK asks for `<dm url>/.default`. The connector follows the .NET
   `Kusto.Ingest.V2` client (`IngestHttpClient.AuthenticateAsync`) instead:
   - the ingestion endpoint must be a trusted Kusto endpoint (same check as the V1 path);

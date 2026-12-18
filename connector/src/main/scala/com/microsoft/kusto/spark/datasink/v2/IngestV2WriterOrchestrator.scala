@@ -310,7 +310,7 @@ object IngestV2WriterOrchestrator {
       error match {
         case _: InterruptedException | _: java.util.concurrent.CancellationException |
             _: IngestV2CacheTimeoutException | _: FinalizationTimeoutException |
-            _: UncertainCommitException =>
+            _: UncertainCommitException | _: RowTooLargeException =>
           false
         case spark: org.apache.spark.SparkThrowable
             if Option(spark.getErrorClass).exists(_.startsWith("SPARK_JOB_CANCELLED")) =>
@@ -392,10 +392,13 @@ object IngestV2WriterOrchestrator {
       protectOnDriver: () => Unit,
       protectOnExecutor: () => Unit,
       moveOnDriver: () => Unit,
-      moveOnExecutor: () => Unit): Unit = {
+      moveOnExecutor: () => Unit,
+      beforeMove: () => Unit = () => ()): Unit = {
     runFinalizationStep(sparkContext, pollingOnDriver, "Protecting staging table from merge")(
       protectOnDriver,
       protectOnExecutor)
+    // Runs on the driver: from here on the data may reach the target table.
+    beforeMove()
     runFinalizationStep(
       sparkContext,
       pollingOnDriver,
@@ -437,8 +440,8 @@ object IngestV2WriterOrchestrator {
       val authentication = plan.authentication
       val targets = plan.targets
       val maxBlobsPerBatch = plan.config.maxBlobsPerBatch
-      val maxBlobSize =
-        math.min(options.batchLimit.toLong * KCONST.OneMegaByte, plan.config.maxDataSizeBytes)
+      val maxDataSize = plan.config.maxDataSizeBytes
+      val maxBlobSize = math.min(options.batchLimit.toLong * KCONST.OneMegaByte, maxDataSize)
       val schema = ctx.data.schema
       val batchId = ctx.batchIdIfExists
       val rdd = ctx.data.queryExecution.toRdd
@@ -462,6 +465,7 @@ object IngestV2WriterOrchestrator {
                 targets,
                 maxBlobsPerBatch,
                 maxBlobSize,
+                maxDataSize,
                 options,
                 batchId,
                 new CachedIngestionConfigSource(dmUrl, authentication))
@@ -549,12 +553,12 @@ object IngestV2WriterOrchestrator {
             crp,
             options,
             sinkStartTime)
-        markCommitStarted()
         protectAndMoveExtents(sparkContext, options.pollingOnDriver)(
           () => protect(ctx.kustoClient),
           () => protect(engineClient()),
           () => move(ctx.kustoClient),
-          () => move(engineClient()))
+          () => move(engineClient()),
+          beforeMove = markCommitStarted)
         KDSU.logInfo(
           myName,
           s"write to Kusto table '${coordinates.table.get}' finished successfully " +
