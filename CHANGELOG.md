@@ -15,7 +15,7 @@ Tags are created as `v4.2_{version}` (Spark 4.2 / master), `v4.0_{version}` (Spa
 - None
 
 ### Fixed
-- None
+- Distributed read with `distributedReadModeTransientCache=true` and `queryFilterPushDown=true` no longer reuses an export made with different pushed-down filters or columns.
 
 ## [7.1.7] - 2026-11-20
 
