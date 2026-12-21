@@ -15,13 +15,13 @@ variables:
 # To validate Spark 3, create a feature branch from release/spark3, copy this
 # YAML into it, commit and push, then open a PR targeting release/spark3.
 # PR validation builds the proposed changes with Java 8/11 in separate
-# build/test jobs. Push or manual runs on a feature branch use Java 17/21;
+# build/test jobs. Push or manual runs on a feature branch use Java 17/21/25;
 # only the exact release/spark3 branch selects Java 8/11 without a PR.
 # Selection uses branch names/PR targets, not branch ancestry or the POM.
 # Generate all job pairs; runtime conditions select the matching versions
 # because the PR target is unavailable during template expansion.
 - name: javaVersions
-  value: '8,11,17,21'
+  value: '8,11,17,21,25'
 - name: isSpark3
   value: $[or(eq(variables['System.PullRequest.TargetBranch'], 'refs/heads/release/spark3'), eq(variables['System.PullRequest.TargetBranch'], 'release/spark3'), and(ne(variables['Build.Reason'], 'PullRequest'), eq(variables['Build.SourceBranch'], 'refs/heads/release/spark3')))]
 
