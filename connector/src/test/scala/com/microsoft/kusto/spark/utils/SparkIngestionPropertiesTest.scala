@@ -3,7 +3,12 @@
 
 package com.microsoft.kusto.spark.utils
 
-import com.microsoft.kusto.spark.datasink.{KustoWriter, SparkIngestionProperties, WriteOptions}
+import com.microsoft.kusto.spark.datasink.{
+  KustoSinkProvider,
+  KustoWriter,
+  SparkIngestionProperties,
+  WriteOptions
+}
 import org.apache.commons.lang3.builder.EqualsBuilder
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.prop.TableDrivenPropertyChecks.forAll
@@ -57,6 +62,28 @@ class SparkIngestionPropertiesTest extends AnyFlatSpec {
     staging.csvMapping = "changed"
     assert(userProps.ingestIfNotExists == java.util.Arrays.asList("tag1"))
     assert(userProps.csvMapping == null)
+  }
+
+  "streaming sink" should "reject ingestIfNotExists, which would skip every later micro-batch" in {
+    def options(props: Option[SparkIngestionProperties]) =
+      WriteOptions(
+        maybeSparkIngestionProperties = props,
+        kustoCustomDebugWriteOptions = KustoCustomDebugWriteOptions())
+
+    val error = intercept[java.security.InvalidParameterException] {
+      KustoSinkProvider.validateStreamingWriteOptions(
+        options(
+          Some(new SparkIngestionProperties(
+            ingestIfNotExists = java.util.Arrays.asList("tag1"),
+            ingestByTags = java.util.Arrays.asList("tag1")))))
+    }
+    assert(error.getMessage.contains("ingestIfNotExists"))
+
+    KustoSinkProvider.validateStreamingWriteOptions(options(None))
+    KustoSinkProvider.validateStreamingWriteOptions(
+      options(Some(new SparkIngestionProperties(ingestByTags = java.util.Arrays.asList("tag1")))))
+    KustoSinkProvider.validateStreamingWriteOptions(
+      options(Some(new SparkIngestionProperties(ingestIfNotExists = new java.util.ArrayList()))))
   }
 
   // This will be called only for WriteOption "Stream"

@@ -16,6 +16,7 @@ Tags are created as `v4.2_{version}` (Spark 4.2 / master), `v4.0_{version}` (Spa
 
 ### Fixed
 - `ingestIfNotExists` in `SparkIngestionProperties` now skips the write when the target table already has a matching `ingest-by` tag. Previously the connector cleared the tags on the caller's properties before the check, so duplicate data was ingested
+- The streaming sink (`KustoSinkProvider`) now rejects `ingestIfNotExists`. Every micro-batch reuses the same tags, so once the check above works, every batch after the first would be skipped silently
 
 ## [7.1.7] - 2026-11-20
 
