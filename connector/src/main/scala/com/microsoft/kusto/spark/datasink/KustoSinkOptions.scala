@@ -71,9 +71,10 @@ object KustoSinkOptions extends KustoOptions {
   val KUSTO_STAGING_RESOURCE_AUTO_CLEANUP_TIMEOUT: String = newOption(
     "stagingResourcesAutoCleanupTimeout")
 
-  // If set to 'Transactional' - guarantees write operation to either completely succeed or fail together
+  // If set to 'Transactional' - nothing reaches the destination table unless all data was ingested,
   // but includes additional steps - it creates a temporary table and after processing the data it polls on ingestion result
-  // after which it will move the data to the destination table (the last part is a metadata operation only)
+  // after which it will move the data to the destination table (the last part is a metadata operation only;
+  // it runs in batches, so a failure during the move can leave part of the data in the destination)
   // If set to 'Queued', the write operation finishes after data is processed by the workers, the data may not be completely
   // available up until the service finishes loading it and failures on the service side will not propagate to Spark.
   // If set to 'KustoStreaming', Kusto streaming ingestion will be used. Streaming ingestion should be used if latency of less than a few seconds is required

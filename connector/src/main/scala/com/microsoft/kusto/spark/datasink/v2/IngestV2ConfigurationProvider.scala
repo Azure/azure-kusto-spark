@@ -5,7 +5,6 @@ package com.microsoft.kusto.spark.datasink.v2
 
 import com.microsoft.azure.kusto.ingest.v2.ConfigurationClient
 import com.microsoft.azure.kusto.ingest.v2.common.{CachedConfigurationData, ConfigurationCache}
-import com.microsoft.azure.kusto.ingest.v2.common.models.ClientDetails
 import com.microsoft.azure.kusto.ingest.v2.models.ConfigurationResponse
 import com.microsoft.kusto.spark.authentication.KustoAuthentication
 import com.microsoft.kusto.spark.utils.{KustoDataSourceUtils => KDSU}
@@ -59,7 +58,7 @@ object IngestV2ConfigurationProvider {
         key.dmUrl,
         IngestV2Authentication.createTokenCredential(key.credential.authentication, key.dmUrl),
         false,
-        new ClientDetails(IngestV2ClientProvider.ApplicationName, KDSU.clientName, ""),
+        IngestV2ClientProvider.clientDetails,
         null,
         null)
       created = true
@@ -102,7 +101,7 @@ object IngestV2ConfigurationProvider {
 
   private def refresh(entry: Entry, stale: Option[Loaded]): Try[Loaded] = {
     val attempts = if (stale.isDefined) 1 else InitialAttempts
-    val result = withRetries(attempts)(queryConfigurationApi(entry.client))
+    val result = withRetries(attempts)(Try(entry.client).flatMap(queryConfigurationApi))
     (result, stale) match {
       case (Success((loaded, ttl)), _) =>
         entry.cached = CachedEntry(Some(loaded), None, deadline(ttl))

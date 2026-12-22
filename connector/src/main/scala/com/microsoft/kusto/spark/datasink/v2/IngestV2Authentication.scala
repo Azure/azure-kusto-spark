@@ -178,7 +178,8 @@ private[v2] object IngestV2Audience {
 
   def resolve(dmUrl: String): String = {
     val info = cloudInfo(dmUrl)
-    KustoTrustedEndpoints.validateTrustedEndpoint(dmUrl, info.getLoginEndpoint)
+    // Same login endpoint as the credential: a missing one means the public cloud.
+    KustoTrustedEndpoints.validateTrustedEndpoint(dmUrl, authorityHost(dmUrl))
     // CloudInfo stores a missing resource as "" where .NET has null.
     Option(info.getKustoServiceResourceId)
       .filter(_.nonEmpty)

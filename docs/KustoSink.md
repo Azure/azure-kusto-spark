@@ -65,9 +65,10 @@ All the options that can be used in the Kusto Sink can be found in KustoSinkOpti
 **Important Optional Parameters:**
 * **KUSTO_WRITE_MODE**
   'writeMode' - For production big loads it is most suggested to move to Queued mode !    
-  **'Transactional'** mode (default) - guarantees write operation to either completely succeed or fail together
+  **'Transactional'** mode (default) - nothing reaches the destination table unless all data was ingested.
   this will include the following additional work: create a temporary table and after processing the data - poll on the ingestion result
-  after which the operation move the data to the destination table (the last part is a metadata operation only).  
+  after which the operation move the data to the destination table (the last part is a metadata operation only).
+  The move runs in batches, so if it fails part-way some data may already be in the destination table; check it before retrying.  
   
   **'Queued'** mode - The write operation finishes after data is processed by the workers, the data may not be completely
   available up until the service finishes loading it, failures on the service side will not propagate to Spark but can still be seen.

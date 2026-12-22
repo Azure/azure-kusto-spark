@@ -196,12 +196,12 @@ object IngestV2QueuedWriter {
   /**
    * Submits blobs that are already uploaded. The SDK does not retry, so the connector resends the
    * submission (with the same blobs and source ids), within at most 5 attempts in total, only
-   * when the service certainly did not take it: throttling (429) or service unavailable (503)
-   * without an operation id, or a connection that could not be opened. When the outcome is
-   * unknown (the request timed out, or the connection failed before the answer was read in full),
-   * nothing is resent, because the service may already have queued the blobs and a resend would
-   * ingest them twice; the failure is reported instead. Nothing is resent once the task is
-   * cancelled.
+   * when the service certainly did not take it: throttling (429) without an operation id, or a
+   * connection that could not be opened. When the outcome is unknown (a 5xx answer, which a
+   * gateway can send after the service accepted the request, a timed-out request, or a connection
+   * that failed before the answer was read in full), nothing is resent, because the service may
+   * already have queued the blobs and a resend would ingest them twice; the failure is reported
+   * instead. Nothing is resent once the task is cancelled.
    *
    * The operation id is required only when the operation is going to be awaited (tracking on).
    */
@@ -284,12 +284,13 @@ object IngestV2QueuedWriter {
       }
 
   /**
-   * True only when the service cannot have accepted the request: it was throttled or unavailable
-   * and returned no operation id, or the connection could not be made.
+   * True only when the service cannot have accepted the request: it was throttled and returned no
+   * operation id, or the connection could not be made. A 503 is not enough: a gateway may send it
+   * after the service already accepted the request.
    */
   private[v2] def isSafeToResubmit(e: Throwable): Boolean = e match {
     case ie: IngestException =>
-      httpStatus(ie).exists(s => s == 429 || s == 503) && !hasOperationId(ie)
+      httpStatus(ie).contains(429) && !hasOperationId(ie)
     case _ =>
       causes(e).exists {
         case _: java.net.ConnectException | _: java.net.UnknownHostException => true

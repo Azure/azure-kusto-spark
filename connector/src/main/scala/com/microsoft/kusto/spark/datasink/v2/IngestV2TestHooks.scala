@@ -14,14 +14,22 @@ private[kusto] object IngestV2TestHooks {
   @volatile var configOverride: Option[IngestionConfig => IngestionConfig] = None
   @volatile var failInsteadOfFallback: Boolean = false
 
+  /** Fails a task right after the service accepted its blobs (local-mode tests only). */
+  @volatile var failAfterSubmit: Boolean = false
+
   /**
    * The format of the last ingest-v2 write on this driver, and whether it went to lake folders.
    */
   @volatile var lastWrite: Option[(IngestionFormat.IngestionFormat, Boolean)] = None
 
+  /** The last staging table kept (with an auto-delete policy) after a failed write. */
+  @volatile var lastKeptStagingTable: Option[String] = None
+
   def reset(): Unit = {
     configOverride = None
     failInsteadOfFallback = false
+    failAfterSubmit = false
     lastWrite = None
+    lastKeptStagingTable = None
   }
 }

@@ -11,11 +11,13 @@ import com.microsoft.kusto.spark.datasink.v2.IngestV2TestHooks
 import com.microsoft.kusto.spark.datasink.{
   IngestionFormat,
   KustoSinkOptions,
+  KustoWriter,
   SchemaAdjustmentMode,
   SinkTableCreationMode,
   SparkIngestionProperties,
   WriteMode
 }
+import com.microsoft.kusto.spark.exceptions.SchemaMatchException
 import com.microsoft.kusto.spark.utils.KustoQueryUtils
 import org.apache.spark.sql._
 import org.apache.spark.sql.functions._
@@ -32,6 +34,7 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable
 import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.util.Try
 
 /**
  * End-to-end tests for the ingest-v2 write path (hidden `enableIngestV2` option).
@@ -81,8 +84,8 @@ class KustoSinkIngestV2E2E extends AnyFlatSpec with BeforeAndAfterAll {
           .executeMgmt(conn.database, s".drop tables (${tables.mkString(",")}) ifexists"))
       }
     } finally {
+      // The session may be shared with other suites in this JVM; it is not stopped here.
       super.afterAll()
-      spark.stop()
     }
   }
 
@@ -481,4 +484,93 @@ class KustoSinkIngestV2E2E extends AnyFlatSpec with BeforeAndAfterAll {
     finally forceIngestV2()
     assertIds(table, 0, 1000)
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // Failures after the service accepted data
+  // ---------------------------------------------------------------------------------------------
+
+  private def failingAfterSubmit[T](body: => T): T = {
+    IngestV2TestHooks.failInsteadOfFallback = false
+    IngestV2TestHooks.failAfterSubmit = true
+    try body
+    finally {
+      IngestV2TestHooks.failAfterSubmit = false
+      forceIngestV2()
+    }
+  }
+
+  it should "retry a transactional write on the existing path after data reached its own staging table" taggedAs KustoE2E in {
+    val table = newTable("fail_after_submit_tx")
+    IngestV2TestHooks.lastKeptStagingTable = None
+    failingAfterSubmit(write(ids(0, 1000, 4), table, WriteMode.Transactional))
+    assertIds(table, 0, 1000)
+
+    // The ingest-v2 staging table really received data, is kept (late ingestions may still reach
+    // it) with an auto-delete policy, and none of its rows reach the target.
+    val staging = IngestV2TestHooks.lastKeptStagingTable.toList
+    staging.foreach(name => createdTables.synchronized(createdTables += name))
+    assert(staging.size == 1, s"expected one kept ingest-v2 staging table, found $staging")
+    val deadline = waitTimeout.fromNow
+    while (count(staging.head) == 0 && deadline.hasTimeLeft()) Thread.sleep(10000)
+    assert(count(staging.head) > 0, "no submission reached the ingest-v2 staging table")
+    val policy =
+      mgmtStrings(
+        s".show table ['${staging.head}'] policy auto_delete | project tostring(Policy)")
+    assert(policy.exists(p => p != null && p.contains("ExpiryDate")), s"no auto-delete: $policy")
+    assertIds(table, 0, 1000)
+  }
+
+  it should "not retry a queued write after data was submitted to the table" taggedAs KustoE2E in {
+    val table = newTable("fail_after_submit_queued")
+    val error = intercept[Exception] {
+      failingAfterSubmit(write(ids(0, 1000, 4), table, WriteMode.Queued))
+    }
+    assert(
+      Iterator
+        .iterate[Throwable](error)(_.getCause)
+        .takeWhile(_ != null)
+        .exists(e => String.valueOf(e.getMessage).contains("failing after a submission")),
+      s"unexpected failure: $error")
+    val deadline = waitTimeout.fromNow
+    while (count(table) == 0 && deadline.hasTimeLeft()) Thread.sleep(10000)
+    Thread.sleep(60000)
+    val rows = count(table)
+    assert(rows > 0 && rows <= 1000, s"unexpected row count $rows")
+    assert(queryLong(s"['$table'] | summarize count_distinct(id)") == rows, "duplicate rows")
+  }
+
+  it should "bind Parquet columns by name, and refuse reordered columns when CSV is written" taggedAs KustoE2E in {
+    val table = newTable("parquet_reordered")
+    mgmt(s".create table ['$table'] (id:long, name:string, amount:real)")
+    IngestV2TestHooks.lastWrite = None
+    val reordered = ids(0, 1000, 4)
+      .select(col("name"), (col("id") * 2).cast(DoubleType).as("amount"), col("id"))
+    val result = Try(
+      write(
+        reordered,
+        table,
+        WriteMode.Transactional,
+        extra = Map(
+          KustoSinkOptions.KUSTO_INGESTION_FORMAT -> "parquet",
+          KustoSinkOptions.KUSTO_TABLE_CREATE_OPTIONS -> SinkTableCreationMode.FailIfNotExist.toString)))
+    IngestV2TestHooks.lastWrite match {
+      case Some((IngestionFormat.Parquet, true)) =>
+        // Lake folders: Parquet columns are matched by name.
+        result.get
+        assertIds(table, 0, 1000)
+        assert(
+          queryLong(
+            s"['$table'] | where name != strcat('value-', id) or amount != id * 2 | count") == 0,
+          "columns were bound by position")
+      case other =>
+        // Storage containers: CSV binds by position, so the reordered DataFrame is refused before
+        // anything is written.
+        assert(other.forall(_._1 == IngestionFormat.CSV), s"unexpected write $other")
+        assert(
+          result.failed.toOption.exists(_.isInstanceOf[SchemaMatchException]),
+          s"expected a schema mismatch, got $result")
+        assert(count(table) == 0)
+    }
+  }
+
 }

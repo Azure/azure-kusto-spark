@@ -74,8 +74,9 @@ exactly as in the existing path. Only the "upload and ingest" step changes.
      (capped at 20, the service limit per request). The limit is read again before each submit,
      so a limit lowered by the service during the write is respected.
    - A submit is retried (up to 5 attempts, jittered backoff, one 10-minute deadline) only when
-     it cannot have been accepted: HTTP 429/503 without an operation id, or a connection that
-     could not be opened. A submit whose outcome is unknown (the request timed out, or the
+     it cannot have been accepted: HTTP 429 without an operation id, or a connection that
+     could not be opened. A submit whose outcome is unknown (a 5xx answer, which a gateway can
+     send after the service accepted the request, a timed-out request, or the
      connection failed before the answer was read in full, even after a success status) is not
      resent, because the service may already have taken it and a resend would ingest the rows
      twice (reusing the source ids does not make the service skip duplicates). Such failures,
@@ -85,8 +86,9 @@ exactly as in the existing path. Only the "upload and ingest" step changes.
    `spark-ingest-v2/<requestId>/<uuid>` under the lake folder, then the files are submitted in
    groups. The shared Spark/Hadoop configuration is not changed. Timestamps are written as UTC
    instants, so Parquet requires `timeZone` to be UTC (CSV writes them in `timeZone`).
-4. **Ingestion properties.** `skipBatching`, drop-by/ingest-by/additional tags,
-   `ingestIfNotExists`, `creationTime`, the mapping reference and the inline mapping are sent.
+4. **Ingestion properties.** `skipBatching`, drop-by/ingest-by/additional tags, `creationTime`,
+   the mapping reference and the inline mapping are sent. `ingestIfNotExists` is checked by the
+   connector (see section 5), not sent with the blobs.
    Tracking is turned on only for transactional writes, which need the status; queued writes
    do not ask for it, like the existing path.
 5. **Queued mode** returns once all blobs are submitted, like the existing path. Operations are
@@ -108,7 +110,7 @@ exactly as in the existing path. Only the "upload and ingest" step changes.
    kept and the error says the commit is uncertain.
    When ingest-v2 fails during the write, the whole write is redone on the existing path only if
    no data can reach the target table twice: nothing was moved yet, and either nothing was
-   submitted or the data went to the connector's own staging table (which is dropped first). It
+   submitted or the data went to the connector's own staging table. It
    is never redone after a cancel or interrupt, a timeout waiting for the configuration or for
    the finish, an uncertain commit, or a row too large for the service.
    Cleanup failures are logged and never replace the original error. A staging table the user
@@ -125,7 +127,10 @@ twice**:
 
 - nothing was submitted yet, or
 - the mode is transactional, the connector owns the staging table and moving extents has not
-  started. The staging table is dropped and the retry uses a new staging table name.
+  started. The retry uses a new staging table name. The old staging table is dropped when no data
+  was submitted; otherwise it is kept with an auto-delete policy
+  (`stagingResourcesAutoCleanupTimeout`, default 7 days), because dropping it would let a late
+  ingestion re-create it without one. Its rows never reach the target table.
 
 Otherwise the error is returned to the caller. Async writes apply the same rules in the
 background. If the retry fails
@@ -144,9 +149,11 @@ too, the ingest-v2 error is attached to it as a suppressed exception.
   SDK deletes them; folder retention should be managed on the Fabric side.
 - **Spark task retries** can submit a partition's data twice: blobs submitted by a failed task
   attempt may still be ingested. The existing path has the same behaviour.
-- **`ingestIfNotExists`** is cleared before the "already ingested" check on both paths
-  (`KustoWriter.getSparkIngestionProperties`), so it never skips. This path keeps that
-  behaviour; the fix for both paths is in #526.
+- **`ingestIfNotExists`** is checked on the driver against the target table's ingest-by tags.
+  For transactional writes the check runs again after the ingestions finish, right before the
+  move, so a write that finished meanwhile is not moved twice. The check and the move are not
+  one step, so two writes with the same tag that finish at the same moment can both be moved.
+  Before #526 the list was cleared before the check on both paths, so it never skipped.
 - **SAS tokens are never logged by the connector.** Container URLs are removed from its log
   lines and error messages (`IngestV2Redaction`), errors from Spark tasks are cleaned before they
   reach Spark, and the storage library's own request logging is turned off for ingest-v2
@@ -163,8 +170,15 @@ too, the ingest-v2 error is attached to it as a suppressed exception.
   - user tokens and token providers are used as given, so they must already be for that resource;
   - application, certificate and Key Vault credentials sign in at the login endpoint published by
     the same metadata (public cloud default if none), so sovereign clouds work as on the V1 path.
-- **Private Link headers.** No extra S2S actor header is sent; the SDK makes it optional.
-  Confirm with the service team that this is enough in every Private Link setup.
+- **Sovereign clouds.** The SDK checks that the ingestion endpoint is trusted when a client is
+  created, using the public cloud's list (`kusto-ingest-v2` 0.0.2-beta,
+  `KustoBaseApiClient` init). Endpoints in other clouds fail that check, so their writes use the
+  existing path.
+- **Private Link headers.** No extra S2S actor header is sent; the SDK makes it optional. Tested
+  without it on a Fabric workspace with workspace Private Link (Fabric Runtime 2.0, daily
+  environment): queued CSV, transactional CSV and Parquet writes each loaded 10,000 of 10,000
+  rows. Other Private Link setups (tenant Private Link, outbound access protection) were not
+  tested.
 
 ## 6. Classes (`com.microsoft.kusto.spark.datasink.v2`)
 

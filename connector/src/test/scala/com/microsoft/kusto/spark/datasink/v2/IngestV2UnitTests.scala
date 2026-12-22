@@ -132,6 +132,43 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       new java.util.concurrent.TimeoutException("not a cache capacity failure")) shouldBe false
   }
 
+  it should "close an evicted entry even when creating the new one fails" in {
+    val closed = scala.collection.mutable.Buffer.empty[String]
+    val cache = new IngestV2BoundedCache[String, String](
+      1,
+      key => if (key == "bad") throw new IllegalStateException("create failed") else key,
+      value => { closed += value; () })
+    cache.use("old")(_ => ())
+    an[IllegalStateException] should be thrownBy cache.use("bad")(_ => ())
+    closed.toList shouldBe List("old")
+    cache.size shouldBe 0
+  }
+
+  it should "close entries left idle, but never one in use or the one asked for" in {
+    val closed = scala.collection.mutable.Buffer.empty[String]
+    var clock = 0L
+    val cache = new IngestV2BoundedCache[String, String](
+      10,
+      identity,
+      value => { closed += value; () },
+      idleTimeout = 10.minutes,
+      now = () => clock)
+    cache.use("old")(_ => ())
+    cache.use("busy") { _ =>
+      clock += 11.minutes.toNanos
+      cache.use("old")(_ => ()) // idle, but asked for: reused
+      closed shouldBe empty
+      clock += 11.minutes.toNanos
+      cache.use("new")(_ => ()) // "old" expired; "busy" is in use
+      closed.toList shouldBe List("old")
+    }
+    cache.size shouldBe 2
+    clock += 11.minutes.toNanos
+    cache.use("newer")(_ => ())
+    closed.toSet shouldBe Set("old", "busy", "new")
+    cache.size shouldBe 1
+  }
+
   "IngestV2SdkLifecycle" should "close both real beta SDK HTTP transports" in {
     val dm = "https://ingest-lifecycle-test.kusto.windows.net"
     val configuration = new com.microsoft.azure.kusto.ingest.v2.ConfigurationClient(
@@ -858,6 +895,50 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       new org.apache.spark.SparkException("Job aborted", error)) shouldBe false
   }
 
+  "IngestV2WriterOrchestrator.mayRetryOnExistingPath" should "retry only when no data can reach the target twice" in {
+    import IngestV2WriterOrchestrator.{mayRetryOnExistingPath, WriteProgress}
+    def progress(submitted: Boolean, commit: Boolean = false) = {
+      val p = new WriteProgress
+      p.dataMayBeSubmitted = submitted
+      p.commitStarted = commit
+      p
+    }
+    val plain = new IllegalStateException("submit failed")
+    val cancelled = new org.apache.spark.SparkException(
+      "aborted",
+      new java.util.concurrent.CancellationException("cancelled"))
+
+    // Nothing submitted: any write mode may retry.
+    mayRetryOnExistingPath(
+      progress(submitted = false),
+      ownsStagingTable = false,
+      plain) shouldBe true
+    mayRetryOnExistingPath(
+      progress(submitted = false),
+      ownsStagingTable = true,
+      plain) shouldBe true
+    // Submitted to the connector's own staging table: the retry uses another one.
+    mayRetryOnExistingPath(
+      progress(submitted = true),
+      ownsStagingTable = true,
+      plain) shouldBe true
+    // Submitted to the target (queued) or to a staging table the user named: never retried.
+    mayRetryOnExistingPath(
+      progress(submitted = true),
+      ownsStagingTable = false,
+      plain) shouldBe false
+    // The move started, or the write was cancelled: never retried.
+    mayRetryOnExistingPath(
+      progress(submitted = true, commit = true),
+      ownsStagingTable = true,
+      plain) shouldBe false
+    mayRetryOnExistingPath(
+      progress(submitted = false),
+      ownsStagingTable = true,
+      cancelled) shouldBe
+      false
+  }
+
   "IngestV2ParquetWriter.tooLarge" should "reject a file above the service limit before submitting" in {
     IngestV2ParquetWriter.tooLarge(Seq("a" -> 10L, "b" -> 100L), 100L) shouldBe None
     IngestV2ParquetWriter.tooLarge(Seq("a" -> 10L, "b" -> 101L), 100L).get should
@@ -870,9 +951,12 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     def ingest(message: String, code: Integer = null) =
       new IngestException(message, null, code, null, null)
     isSafeToResubmit(ingest("Failed. Status: 429, Body: {}")) shouldBe true
-    isSafeToResubmit(ingest("Failed. Status: 503, Body: {}")) shouldBe true
-    isSafeToResubmit(ingest("x", 503)) shouldBe true
-    isSafeToResubmit(ingest("Failed. Status: 503, Body: x. OperationId N/A")) shouldBe true
+    isSafeToResubmit(ingest("x", 429)) shouldBe true
+    isSafeToResubmit(ingest("Failed. Status: 429, Body: x. OperationId N/A")) shouldBe true
+    // A gateway can answer 503 after the service accepted the request.
+    isSafeToResubmit(ingest("Failed. Status: 503, Body: {}")) shouldBe false
+    isSafeToResubmit(ingest("x", 503)) shouldBe false
+    isSafeToResubmit(ingest("Failed. Status: 503, Body: x. OperationId N/A")) shouldBe false
     // The service answered with an operation id, so it may have accepted the blobs.
     isSafeToResubmit(ingest("Failed. Status: 503, Body: x. OperationId 0f1e-77")) shouldBe false
     isSafeToResubmit(ingest("Failed. Status: 429, Body: x. OperationId 0f1e-77")) shouldBe false
@@ -1088,6 +1172,20 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       throw retryable
     }
     calls shouldBe MaxSubmitAttempts
+
+    // A 503 may come after the service accepted the blobs, so it is sent only once.
+    calls = 0
+    a[com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException] should be thrownBy
+      withSubmitRetries(deadline(600), "t", _ => ()) { _ =>
+        calls += 1
+        throw new com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException(
+          "Failed. Status: 503, Body: {}. OperationId N/A",
+          null,
+          503,
+          null,
+          null)
+      }
+    calls shouldBe 1
 
     calls = 0
     an[IllegalStateException] should be thrownBy withSubmitRetries(deadline(600), "t", _ => ()) {
@@ -1448,6 +1546,8 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       "https://login.microsoftonline.us"
     IngestV2Audience.authorityHost(endpoint("blank", "")) shouldBe
       CloudInfo.DEFAULT_PUBLIC_LOGIN_URL
+    // A public-cloud endpoint that publishes no login endpoint is still trusted.
+    IngestV2Audience.resolve(endpoint("blank-resolve", " ")) shouldBe "https://kusto.x"
     Seq("http://login.example.com", "https://login.example.com?x=1", "https:///path").foreach {
       login =>
         an[IllegalArgumentException] should be thrownBy IngestV2Audience.authorityHost(

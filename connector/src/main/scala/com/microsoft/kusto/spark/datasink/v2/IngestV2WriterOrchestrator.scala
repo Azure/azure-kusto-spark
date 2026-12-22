@@ -14,7 +14,10 @@ import com.microsoft.kusto.spark.datasink.{
   WriteMode,
   WriteOptions
 }
-import com.microsoft.kusto.spark.utils.CslCommandsGenerator.generateTableAlterMergePolicyCommand
+import com.microsoft.kusto.spark.utils.CslCommandsGenerator.{
+  generateTableAlterAutoDeletePolicy,
+  generateTableAlterMergePolicyCommand
+}
 import com.microsoft.kusto.spark.utils.KustoConstants.IngestSkippedTrace
 import com.microsoft.kusto.spark.utils.{
   ContainerProvider,
@@ -256,18 +259,35 @@ object IngestV2WriterOrchestrator {
     }
   }
 
+  /** How far a write got; updated by the finalizer thread, read when the write fails. */
+  private[kusto] final class WriteProgress {
+    @volatile var dataMayBeSubmitted = false
+    @volatile var commitStarted = false
+  }
+
+  /**
+   * Whether a failed write may be repeated on the existing path. Nothing may have reached the
+   * target yet, and any submitted data must only be able to land in a staging table this write
+   * owns (the retry uses a different one).
+   */
+  private[kusto] def mayRetryOnExistingPath(
+      progress: WriteProgress,
+      ownsStagingTable: Boolean,
+      error: Throwable): Boolean =
+    !progress.commitStarted && (!progress.dataMayBeSubmitted || ownsStagingTable) &&
+      permitsFallback(error)
+
   private def run(plan: Plan, ctx: WriteContext, allowFallback: Boolean): Unit = {
     val options = ctx.writeOptions
     val transactional = options.writeMode == WriteMode.Transactional
     val ownsStagingTable = transactional && options.userTempTableName.isEmpty
-    var dataMayBeSubmitted = false
-    var commitStarted = false
+    val progress = new WriteProgress
 
     try {
-      val submitted = runJob(plan, ctx, () => dataMayBeSubmitted = true)
+      val submitted = runJob(plan, ctx, () => progress.dataMayBeSubmitted = true)
       if (transactional) {
         finalizeWithOptions(options) {
-          finalizeTransactional(plan, ctx, submitted.operations, () => commitStarted = true)
+          finalizeTransactional(plan, ctx, submitted.operations, progress)
         }
       } else {
         KDSU.logInfo(
@@ -281,13 +301,10 @@ object IngestV2WriterOrchestrator {
       case e: UncertainCommitException => throw e
       case NonFatal(raw) =>
         val e = IngestV2Redaction.sanitize(raw)
-        if (ownsStagingTable && !commitStarted) {
-          dropStagingTable(ctx)
+        if (ownsStagingTable && !progress.commitStarted) {
+          releaseStagingTable(ctx, progress)
         }
-        val safeToRetry =
-          !commitStarted && (!dataMayBeSubmitted || ownsStagingTable) &&
-            permitsFallback(raw)
-        if (allowFallback && safeToRetry) {
+        if (allowFallback && mayRetryOnExistingPath(progress, ownsStagingTable, raw)) {
           throw new IngestV2FallbackException(
             s"ingest-v2 write failed before any data could reach '${ctx.coordinates.table.get}': $e",
             e,
@@ -427,7 +444,8 @@ object IngestV2WriterOrchestrator {
           database,
           table,
           client,
-          plan.targets.pathFor(0),
+          // Spark writes all files of one write into one folder; writes are spread over folders.
+          plan.targets.pathFor(options.requestId.hashCode),
           plan.config.maxBlobsPerBatch,
           plan.config.maxDataSizeBytes,
           options,
@@ -473,6 +491,9 @@ object IngestV2WriterOrchestrator {
           }
           submittedCount.add(operations.size.toLong)
           if (transactional) operations.foreach(results.add)
+          if (operations.nonEmpty && IngestV2TestHooks.failAfterSubmit) {
+            throw new IllegalStateException("test hook: failing after a submission was accepted")
+          }
         }
       }
       Submitted(results.value.asScala.toList, submittedCount.value)
@@ -480,26 +501,19 @@ object IngestV2WriterOrchestrator {
   }
 
   /**
-   * Mirrors FinalizeHelper on the existing path: re-check ingest-by tags, wait for every
-   * operation, protect the staging table from merges and move its extents to the table, then drop
-   * it.
+   * Mirrors FinalizeHelper on the existing path: wait for every operation, re-check ingest-by
+   * tags, protect the staging table from merges and move its extents to the table, then drop it.
+   * The tags are checked after waiting, right before the move, so a write that finished meanwhile
+   * is seen. This is still not atomic with the move.
    */
   private def finalizeTransactional(
       plan: Plan,
       ctx: WriteContext,
       operations: List[IngestV2SubmittedOperation],
-      markCommitStarted: () => Unit): Unit = {
+      progress: WriteProgress): Unit = {
     val options = ctx.writeOptions
     val coordinates = ctx.coordinates
-    if (!ctx.kustoClient.shouldIngestData(
-        coordinates,
-        options.maybeSparkIngestionProperties,
-        ctx.tableExists,
-        ctx.crp)) {
-      KDSU.logInfo(myName, s"$IngestSkippedTrace '${coordinates.table.get}'")
-      if (options.userTempTableName.isEmpty) dropStagingTable(ctx)
-      return
-    }
+    var skipped = false
 
     withFinalizationCleanup {
       val sparkContext = ctx.data.sparkSession.sparkContext
@@ -521,7 +535,15 @@ object IngestV2WriterOrchestrator {
         poll,
         poll)
 
-      if (operations.nonEmpty) {
+      // The target exists by now even if this write created it, so its tags are always checked.
+      if (!ctx.kustoClient.shouldIngestData(
+          coordinates,
+          options.maybeSparkIngestionProperties,
+          tableExists = true,
+          ctx.crp)) {
+        skipped = true
+        KDSU.logInfo(myName, s"$IngestSkippedTrace '${coordinates.table.get}'")
+      } else if (operations.nonEmpty) {
         KDSU.logInfo(
           myName,
           s"Final ingestion step: Moving extents from '${ctx.tmpTableName}', requestId: " +
@@ -558,7 +580,7 @@ object IngestV2WriterOrchestrator {
           () => protect(engineClient()),
           () => move(ctx.kustoClient),
           () => move(engineClient()),
-          beforeMove = markCommitStarted)
+          beforeMove = () => progress.commitStarted = true)
         KDSU.logInfo(
           myName,
           s"write to Kusto table '${coordinates.table.get}' finished successfully " +
@@ -571,12 +593,45 @@ object IngestV2WriterOrchestrator {
       }
     } { completed =>
       // The data is already in the table once the write completed, so failing to drop the
-      // (now empty) staging table must not fail the write. After a failure, a staging table the
-      // user named is kept, as on the existing path.
-      if (completed) dropStagingTable(ctx, afterFailure = false)
-      else if (options.userTempTableName.isEmpty) dropStagingTable(ctx)
+      // (now empty) staging table must not fail the write. A skipped write or a failure keeps a
+      // staging table the user named, as on the existing path.
+      val ownsStagingTable = options.userTempTableName.isEmpty
+      if (completed && (!skipped || ownsStagingTable)) dropStagingTable(ctx, afterFailure = false)
+      else if (!completed && ownsStagingTable) releaseStagingTable(ctx, progress)
     }
   }
+
+  /**
+   * Drops the connector's staging table after a failure, unless data may have been submitted:
+   * dropping it then lets a late ingestion re-create it without any cleanup policy. Finished
+   * polling does not rule this out, because a Spark task attempt that failed after submitting is
+   * not tracked. It is kept with an auto-delete policy instead (also when a creation time
+   * disabled the usual one), and kept even if setting that policy fails.
+   */
+  private def releaseStagingTable(ctx: WriteContext, progress: WriteProgress): Unit =
+    if (!progress.dataMayBeSubmitted) dropStagingTable(ctx)
+    else {
+      val expiry = Instant.now.plusSeconds(ctx.writeOptions.autoCleanupTime.toSeconds)
+      try {
+        ctx.kustoClient.executeEngine(
+          ctx.coordinates.database,
+          generateTableAlterAutoDeletePolicy(ctx.tmpTableName, expiry),
+          "alterAutoDelete",
+          ctx.crp)
+        IngestV2TestHooks.lastKeptStagingTable = Some(ctx.tmpTableName)
+        KDSU.logWarn(
+          myName,
+          s"Keeping the staging table '${ctx.tmpTableName}' because submitted ingestions may " +
+            s"still reach it; it is deleted automatically at $expiry")
+      } catch {
+        case NonFatal(e) =>
+          KDSU.logWarn(
+            myName,
+            s"Could not set an auto-delete policy on the staging table '${ctx.tmpTableName}', " +
+              s"which submitted ingestions may still reach; keeping it. Drop it manually once " +
+              s"those ingestions finish: ${IngestV2Redaction.describe(e)}")
+      }
+    }
 
   private def dropStagingTable(ctx: WriteContext, afterFailure: Boolean = true): Unit =
     try

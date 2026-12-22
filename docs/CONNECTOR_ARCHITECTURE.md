@@ -82,7 +82,7 @@ The Azure Kusto Spark Connector enables bidirectional data flow between Apache S
 
 | Mode | Description | Temp Table | Atomicity |
 |------|-------------|-----------|-----------|
-| **Transactional** (default) | Write to temp table → move extents to target | Yes | Atomic (all-or-nothing) |
+| **Transactional** (default) | Write to temp table → move extents to target | Yes | All-or-nothing until the move; the move runs in batches, so if it fails part-way some data may already be in the target |
 | **Queued** | Write directly to target via queued ingestion | No | Eventually consistent |
 | **KustoStreaming** | Stream directly to Kusto engine (≤4MB batches) | No | Per-batch |
 
