@@ -32,7 +32,11 @@ final case class IngestionConfig(
   def prefersLakeUpload: Boolean =
     preferredUploadMethod.exists(_.trim.equalsIgnoreCase(IngestionConfig.LakeUploadMethod))
 
-  /** The service asks for ingest-v2: REST ingestion and/or OneLake upload. */
+  /**
+   * Either answer is enough. The service decides them separately: with outbound access protection
+   * but no Private Link it asks for "Lake" upload with "Queue" ingestion, and the existing path
+   * cannot upload to OneLake.
+   */
   def isV2Preferred: Boolean = prefersRestIngestion || prefersLakeUpload
 
   /**

@@ -58,7 +58,6 @@ import scala.util.{Failure, Success, Try}
  */
 object IngestV2WriterOrchestrator {
   private val myName = this.getClass.getSimpleName
-  private[v2] val ConnectorVersion = KCONST.ClientName
 
   /** Decisions taken before the write starts. */
   final case class Plan(
@@ -138,8 +137,7 @@ object IngestV2WriterOrchestrator {
                     }
                   }
                   IngestV2ClientCache
-                    .withClient(dm, authentication, ConnectorVersion, writeOptions.timeout)(_ =>
-                      ())
+                    .withClient(dm, authentication, writeOptions.timeout)(_ => ())
                 } match {
                   case Failure(e: IngestV2CacheTimeoutException) => throw e
                   case Failure(e) =>
@@ -434,24 +432,22 @@ object IngestV2WriterOrchestrator {
     IngestV2TestHooks.lastWrite = Some((plan.format, plan.targets.isLake))
 
     if (plan.format == IngestionFormat.Parquet) {
-      val operations = IngestV2ClientCache.withClient(
-        plan.dmUrl,
-        plan.authentication,
-        ConnectorVersion,
-        options.timeout) { client =>
-        IngestV2ParquetWriter.ingestDataFrame(
-          ctx.data,
-          database,
-          table,
-          client,
-          // Spark writes all files of one write into one folder; writes are spread over folders.
-          plan.targets.pathFor(options.requestId.hashCode),
-          plan.config.maxBlobsPerBatch,
-          plan.config.maxDataSizeBytes,
-          options,
-          markSubmitted,
-          new CachedIngestionConfigSource(plan.dmUrl, plan.authentication))
-      }
+      val operations =
+        IngestV2ClientCache.withClient(plan.dmUrl, plan.authentication, options.timeout) {
+          client =>
+            IngestV2ParquetWriter.ingestDataFrame(
+              ctx.data,
+              database,
+              table,
+              client,
+              // Spark writes all files of one write into one folder; writes are spread over folders.
+              plan.targets.pathFor(options.requestId.hashCode),
+              plan.config.maxBlobsPerBatch,
+              plan.config.maxDataSizeBytes,
+              options,
+              markSubmitted,
+              new CachedIngestionConfigSource(plan.dmUrl, plan.authentication))
+        }
       Submitted(if (transactional) operations else Nil, operations.size.toLong)
     } else {
       val dmUrl = plan.dmUrl
@@ -469,11 +465,7 @@ object IngestV2WriterOrchestrator {
       rdd.foreachPartition { rows: Iterator[InternalRow] =>
         if (rows.hasNext) {
           val operations = IngestV2Redaction.sanitizingErrors {
-            IngestV2ClientCache.withClient(
-              dmUrl,
-              authentication,
-              ConnectorVersion,
-              options.timeout) { client =>
+            IngestV2ClientCache.withClient(dmUrl, authentication, options.timeout) { client =>
               IngestV2QueuedWriter.ingestPartition(
                 rows,
                 schema,
@@ -521,13 +513,12 @@ object IngestV2WriterOrchestrator {
       val authentication = plan.authentication
       val poll = () => {
         if (operations.nonEmpty) {
-          IngestV2ClientCache.withClient(dm, authentication, ConnectorVersion, options.timeout) {
-            client =>
-              IngestV2StatusTracker.waitForCompletion(
-                operations,
-                client,
-                Duration.ofMillis(options.timeout.toMillis),
-                options.requestId)
+          IngestV2ClientCache.withClient(dm, authentication, options.timeout) { client =>
+            IngestV2StatusTracker.waitForCompletion(
+              operations,
+              client,
+              Duration.ofMillis(options.timeout.toMillis),
+              options.requestId)
           }
         }
       }

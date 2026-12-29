@@ -7,7 +7,7 @@ import com.microsoft.azure.kusto.ingest.v2.builders.QueuedIngestClientBuilder
 import com.microsoft.azure.kusto.ingest.v2.client.QueuedIngestClient
 import com.microsoft.kusto.spark.authentication.KustoAuthentication
 import com.microsoft.azure.kusto.ingest.v2.common.models.ClientDetails
-import com.microsoft.kusto.spark.utils.{KustoDataSourceUtils => KDSU}
+import com.microsoft.kusto.spark.utils.{KustoConstants => KCONST, KustoDataSourceUtils => KDSU}
 import org.apache.spark.SPARK_VERSION
 
 import scala.collection.JavaConverters._
@@ -15,10 +15,7 @@ import scala.collection.JavaConverters._
 /**
  * Lazily builds the ingest-v2 SDK queued client for one DM endpoint and authentication.
  */
-class IngestV2ClientProvider(
-    dmUrl: String,
-    authentication: KustoAuthentication,
-    connectorVersion: String) {
+class IngestV2ClientProvider(dmUrl: String, authentication: KustoAuthentication) {
 
   private val myName = this.getClass.getSimpleName
   @volatile private var queuedClientCreated = false
@@ -30,7 +27,7 @@ class IngestV2ClientProvider(
       .create(dmUrl)
       .withAuthentication(IngestV2Authentication.createTokenCredential(authentication, dmUrl))
       .withConnectorClientDetails(
-        IngestV2ClientProvider.ConnectorName,
+        KCONST.ClientName,
         KDSU.Version,
         false,
         null,
@@ -60,16 +57,16 @@ class IngestV2ClientProvider(
 object IngestV2ClientProvider {
 
   /**
-   * Traced as "Kusto.Spark.Connector:{version}", like the existing path, plus "ingest:v2" so the
-   * service can tell ingest-v2 requests apart. The user name is not sent.
+   * Added to the application name of the existing path (see `KustoClientCache`), which is kept
+   * unchanged so usage reports count both paths as the same connector. "ingest:{v2}" tells them
+   * apart.
    */
-  private[v2] val ConnectorName = "Spark.Connector"
   private[v2] val TraceFields: java.util.Map[String, String] =
     Map("spark.version" -> SPARK_VERSION, "ingest" -> "v2").asJava
 
   private[v2] def clientDetails: ClientDetails =
     ClientDetails.Companion.fromConnectorDetails(
-      ConnectorName,
+      KCONST.ClientName,
       KDSU.Version,
       false,
       null,

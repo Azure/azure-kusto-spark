@@ -18,7 +18,11 @@ import com.microsoft.kusto.spark.authentication.{
 }
 import com.microsoft.kusto.spark.common.{KustoCoordinates, KustoDebugOptions}
 import com.microsoft.kusto.spark.datasink._
-import com.microsoft.kusto.spark.utils.{KustoCustomDebugWriteOptions, KustoDataSourceUtils}
+import com.microsoft.kusto.spark.utils.{
+  KustoClientCache,
+  KustoCustomDebugWriteOptions,
+  KustoDataSourceUtils
+}
 import org.apache.hadoop.conf.Configuration
 import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
@@ -178,7 +182,7 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       new com.microsoft.azure.kusto.ingest.v2.common.models.ClientDetails("test", "test", ""),
       null,
       null)
-    val provider = new IngestV2ClientProvider(dm, auth, "test")
+    val provider = new IngestV2ClientProvider(dm, auth)
     try {
       val configHttp = IngestV2SdkLifecycle.initialize(configuration)
       val queuedHttp = IngestV2SdkLifecycle.initialize(provider.queuedClient)
@@ -194,6 +198,31 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       IngestV2SdkLifecycle.close(configuration)
       provider.close()
     }
+  }
+
+  "IngestV2ClientProvider" should "send the existing path's application name plus an ingest-v2 marker" in {
+    val existing = KustoClientCache
+      .getClient(
+        "https://client-name-test.kusto.windows.net",
+        auth,
+        Some("https://ingest-client-name-test.kusto.windows.net"),
+        "client-name-test")
+      .ingestKcsb
+      .getApplicationNameForTracing
+    IngestV2ClientProvider.clientDetails.getApplicationForTracing shouldBe
+      s"$existing|ingest:{v2}"
+
+    val provider =
+      new IngestV2ClientProvider("https://ingest-client-name-test.kusto.windows.net", auth)
+    try {
+      val apiClient = classOf[com.microsoft.azure.kusto.ingest.v2.client.QueuedIngestClient]
+        .getDeclaredField("apiClient")
+      apiClient.setAccessible(true)
+      apiClient
+        .get(provider.queuedClient)
+        .asInstanceOf[com.microsoft.azure.kusto.ingest.v2.KustoBaseApiClient]
+        .getClientDetails shouldBe IngestV2ClientProvider.clientDetails
+    } finally provider.close()
   }
 
   "IngestV2QueuedWriter.awaitSubmit" should "cancel an unfinished SDK call before an interrupted lease is released" in {
@@ -404,6 +433,13 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     config(ingestionMethod = Some("Rest")).isV2Preferred shouldBe true
     config(ingestionMethod = Some(" rest ")).isV2Preferred shouldBe true
     config(uploadMethod = Some("LAKE")).isV2Preferred shouldBe true
+    // Outbound access protection without Private Link.
+    config(
+      ingestionMethod = Some("Queue"),
+      uploadMethod = Some("Lake")).isV2Preferred shouldBe true
+    config(
+      ingestionMethod = Some("Rest"),
+      uploadMethod = Some("Storage")).isV2Preferred shouldBe true
     config(
       ingestionMethod = Some("Queue"),
       uploadMethod = Some("Storage")).isV2Preferred shouldBe false

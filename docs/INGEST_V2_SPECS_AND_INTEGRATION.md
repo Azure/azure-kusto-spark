@@ -27,6 +27,12 @@ a setting ingest-v2 cannot honour (below)      -> existing path
 otherwise                                      -> ingest-v2
 ```
 
+"Rest" or "Lake" alone is enough, because the service decides them separately. With outbound access
+protection but no Private Link it asks for "Lake" upload with "Queue" ingestion. The existing path
+cannot upload to OneLake, so that write needs ingest-v2. Ingest-v2 always submits through the REST
+endpoint, even when the service prefers "Queue"; the service registers that endpoint together with
+the configuration endpoint, under one setting.
+
 `{dm}` is `ingestionUrl` when given, otherwise `https://ingest-<cluster host>`, the same URL the
 existing path uses. The configuration is cached per DM URL and credentials (compared field by
 field, including secrets that the connector's authentication equality ignores) for the service's
@@ -174,6 +180,11 @@ too, the ingest-v2 error is attached to it as a suppressed exception.
   created, using the public cloud's list (`kusto-ingest-v2` 0.0.2-beta,
   `KustoBaseApiClient` init). Endpoints in other clouds fail that check, so their writes use the
   existing path.
+- **Client name in service logs.** Ingest-v2 sends the same application name as the existing path
+  (`Kusto.Kusto.Spark.Connector:<version>...`), so usage reports count both as one connector. It
+  adds `|ingest:{v2}` at the end. On ingestion messages the marker shows which path sent the data.
+  Do not count writes from other requests: the configuration is read (with the marker) before a
+  write that ends up on the existing path, and table commands never carry it.
 - **Private Link headers.** No extra S2S actor header is sent; the SDK makes it optional. Tested
   without it on a Fabric workspace with workspace Private Link (Fabric Runtime 2.0, daily
   environment): queued CSV, transactional CSV and Parquet writes each loaded 10,000 of 10,000

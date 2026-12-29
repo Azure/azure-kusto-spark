@@ -16,28 +16,20 @@ import scala.concurrent.duration.FiniteDuration
 object IngestV2ClientCache {
   private val myName = this.getClass.getSimpleName
 
-  private final case class CacheKey(
-      dmUrl: String,
-      credential: IngestV2CredentialKey,
-      connectorVersion: String)
+  private final case class CacheKey(dmUrl: String, credential: IngestV2CredentialKey)
 
   private val cache = new IngestV2BoundedCache[CacheKey, IngestV2ClientProvider](
     128,
     key => {
       KDSU.logInfo(myName, s"Creating IngestV2ClientProvider for DM: ${key.dmUrl}")
-      new IngestV2ClientProvider(key.dmUrl, key.credential.authentication, key.connectorVersion)
+      new IngestV2ClientProvider(key.dmUrl, key.credential.authentication)
     },
     _.close())
 
-  def withClient[T](
-      dmUrl: String,
-      authentication: KustoAuthentication,
-      connectorVersion: String,
-      timeout: FiniteDuration)(
+  def withClient[T](dmUrl: String, authentication: KustoAuthentication, timeout: FiniteDuration)(
       f: com.microsoft.azure.kusto.ingest.v2.client.QueuedIngestClient => T): T =
-    cache.use(
-      CacheKey(dmUrl, new IngestV2CredentialKey(authentication), connectorVersion),
-      timeout)(p => f(p.queuedClient))
+    cache.use(CacheKey(dmUrl, new IngestV2CredentialKey(authentication)), timeout)(p =>
+      f(p.queuedClient))
 
   /** Closes and removes all cached clients (tests). */
   def clearCache(): Unit = {
