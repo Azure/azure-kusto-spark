@@ -34,7 +34,7 @@ From versions 5.2.0 and up, the connector is packaged as an uber jar to avoid co
 
 The hidden `enableIngestV2` option (off by default, set by the Fabric connector wrapper) lets
 queued and transactional writes use the `kusto-ingest-v2` SDK when the service's ingestion
-configuration asks for REST ingestion or OneLake uploads, for example with Fabric Private Link.
+configuration asks for REST ingestion and OneLake uploads, for example with Fabric Private Link.
 Table creation, schema adjustment, staging tables, ingestion properties, `pollingOnDriver`,
 `timeout` and `isAsync` behave as on the existing path, and every submitted blob must succeed
 before extents are moved. Streaming writes, `ensureNoDuplicatedBlobs`, a user-provided ingestion

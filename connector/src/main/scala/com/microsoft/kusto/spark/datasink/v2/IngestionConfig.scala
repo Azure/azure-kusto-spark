@@ -32,12 +32,8 @@ final case class IngestionConfig(
   def prefersLakeUpload: Boolean =
     preferredUploadMethod.exists(_.trim.equalsIgnoreCase(IngestionConfig.LakeUploadMethod))
 
-  /**
-   * Either answer is enough. The service decides them separately: with outbound access protection
-   * but no Private Link it asks for "Lake" upload with "Queue" ingestion, and the existing path
-   * cannot upload to OneLake.
-   */
-  def isV2Preferred: Boolean = prefersRestIngestion || prefersLakeUpload
+  /** Both are required: a service that asks for only one of them keeps the existing path. */
+  def isV2Preferred: Boolean = prefersRestIngestion && prefersLakeUpload
 
   /**
    * Picks the upload targets exactly like the SDKs (`ManagedUploader.SelectContainers`):

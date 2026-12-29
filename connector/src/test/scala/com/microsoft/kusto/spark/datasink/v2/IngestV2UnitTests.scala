@@ -429,21 +429,21 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       options(writeMode = WriteMode.KustoStreaming)) shouldBe None
   }
 
-  "IngestionConfig" should "prefer ingest-v2 only for Rest ingestion or Lake upload, ignoring case" in {
-    config(ingestionMethod = Some("Rest")).isV2Preferred shouldBe true
-    config(ingestionMethod = Some(" rest ")).isV2Preferred shouldBe true
-    config(uploadMethod = Some("LAKE")).isV2Preferred shouldBe true
-    // Outbound access protection without Private Link.
-    config(
-      ingestionMethod = Some("Queue"),
-      uploadMethod = Some("Lake")).isV2Preferred shouldBe true
-    config(
-      ingestionMethod = Some("Rest"),
-      uploadMethod = Some("Storage")).isV2Preferred shouldBe true
-    config(
-      ingestionMethod = Some("Queue"),
-      uploadMethod = Some("Storage")).isV2Preferred shouldBe false
-    config().isV2Preferred shouldBe false
+  "IngestionConfig" should "prefer ingest-v2 only for Rest ingestion with Lake upload, ignoring case" in {
+    for {
+      (ingestion, upload, expected) <- Seq(
+        (Some("Rest"), Some("Lake"), true),
+        (Some(" rest "), Some("LAKE"), true),
+        // Outbound access protection without Private Link.
+        (Some("Queue"), Some("Lake"), false),
+        (Some("Rest"), Some("Storage"), false),
+        (Some("Queue"), Some("Storage"), false),
+        (Some("Rest"), None, false),
+        (None, Some("Lake"), false),
+        (None, None, false))
+    } withClue(s"$ingestion, $upload: ") {
+      config(ingestionMethod = ingestion, uploadMethod = upload).isV2Preferred shouldBe expected
+    }
   }
 
   it should "select upload targets like the SDK" in {

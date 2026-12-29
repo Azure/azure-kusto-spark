@@ -40,10 +40,10 @@ import scala.util.Try
  * End-to-end tests for the ingest-v2 write path (hidden `enableIngestV2` option).
  *
  * The test cluster's configuration asks for queued ingestion into storage containers, which would
- * silently select the existing path. The suite therefore forces the service's preferred ingestion
- * method to REST and makes any fallback to the existing path fail the test, so every write below
- * really goes through ingest-v2 (except where a test turns that off on purpose). Results are
- * compared with what the existing path writes for the same data.
+ * silently select the existing path. The suite therefore forces the service's preferences to REST
+ * and Lake and makes any fallback to the existing path fail the test, so every write below really
+ * goes through ingest-v2 (except where a test turns that off on purpose). Results are compared
+ * with what the existing path writes for the same data.
  *
  * Requires the environment variables kustoCluster, kustoDatabase and kustoAadAuthorityID (an az
  * CLI token is used when accessToken is not set). Run with: mvn test -pl connector
@@ -71,8 +71,8 @@ class KustoSinkIngestV2E2E extends AnyFlatSpec with BeforeAndAfterAll {
   }
 
   private def forceIngestV2(): Unit = {
-    IngestV2TestHooks.configOverride =
-      Some(config => config.copy(preferredIngestionMethod = Some("Rest")))
+    IngestV2TestHooks.configOverride = Some(
+      _.copy(preferredIngestionMethod = Some("Rest"), preferredUploadMethod = Some("Lake")))
     IngestV2TestHooks.failInsteadOfFallback = true
   }
 
@@ -478,8 +478,12 @@ class KustoSinkIngestV2E2E extends AnyFlatSpec with BeforeAndAfterAll {
   it should "fall back to the existing path when ingest-v2 cannot be used" taggedAs KustoE2E in {
     val table = newTable("fallback")
     IngestV2TestHooks.failInsteadOfFallback = false
-    IngestV2TestHooks.configOverride =
-      Some(_.copy(preferredIngestionMethod = Some("Rest"), blobPaths = Nil, oneLakePaths = Nil))
+    IngestV2TestHooks.configOverride = Some(
+      _.copy(
+        preferredIngestionMethod = Some("Rest"),
+        preferredUploadMethod = Some("Lake"),
+        blobPaths = Nil,
+        oneLakePaths = Nil))
     try write(ids(0, 1000, 4), table, WriteMode.Transactional)
     finally forceIngestV2()
     assertIds(table, 0, 1000)

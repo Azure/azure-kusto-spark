@@ -147,7 +147,7 @@ object KustoWriter {
   /**
    * Decides whether this write uses ingest-v2. Only when the hidden `enableIngestV2` option is
    * set (by the Fabric connector), the write is queued or transactional, and the service's
-   * ingestion configuration asks for REST ingestion or OneLake uploads. Any problem here selects
+   * ingestion configuration asks for REST ingestion and OneLake uploads. Any problem here selects
    * the existing path; nothing has been changed yet.
    */
   private[kusto] def planIngestV2(
@@ -169,7 +169,8 @@ object KustoWriter {
               "the ingestion configuration could not be read: " + v2.IngestV2Redaction.describe(
                 e))
           case Success(config) if !config.isV2Preferred =>
-            Left(s"the service does not ask for REST ingestion or OneLake uploads ($config)")
+            Left(
+              s"the service does not ask for both REST ingestion and OneLake uploads ($config)")
           case Success(config) =>
             v2.IngestV2WriterOrchestrator.plan(
               tableCoordinates,

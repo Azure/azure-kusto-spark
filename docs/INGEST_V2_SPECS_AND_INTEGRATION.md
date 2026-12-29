@@ -21,17 +21,16 @@ The path is **off by default**. Open-source users keep the existing ingestion pa
 enableIngestV2 = false                         -> existing path
 writeMode = KustoStreaming                     -> existing path (the configuration API is not called)
 GET {dm}/v1/rest/ingestion/configuration fails -> existing path
-service asks for neither "Rest" ingestion
-  nor "Lake" upload (case-insensitive)         -> existing path
+service does not ask for both "Rest" ingestion
+  and "Lake" upload (case-insensitive)         -> existing path
 a setting ingest-v2 cannot honour (below)      -> existing path
 otherwise                                      -> ingest-v2
 ```
 
-"Rest" or "Lake" alone is enough, because the service decides them separately. With outbound access
-protection but no Private Link it asks for "Lake" upload with "Queue" ingestion. The existing path
-cannot upload to OneLake, so that write needs ingest-v2. Ingest-v2 always submits through the REST
-endpoint, even when the service prefers "Queue"; the service registers that endpoint together with
-the configuration endpoint, under one setting.
+The service decides the two values separately, and both are required. Private Link normally gives
+"Rest" and "Lake". Outbound access protection without Private Link gives "Queue" and "Lake", so
+those writes stay on the existing path, which cannot upload to OneLake. The reason is logged with
+the configuration values.
 
 `{dm}` is `ingestionUrl` when given, otherwise `https://ingest-<cluster host>`, the same URL the
 existing path uses. The configuration is cached per DM URL and credentials (compared field by
@@ -60,8 +59,8 @@ Settings that keep the existing path:
 Table creation, schema adjustment, the staging (temporary) table and its policies are prepared
 exactly as in the existing path. Only the "upload and ingest" step changes.
 
-1. **Upload targets.** Chosen like the SDKs: only lake folders -> OneLake; only containers ->
-   storage; both -> `preferredUploadMethod` decides (`Lake` -> OneLake, anything else -> storage).
+1. **Upload targets.** OneLake when the service returns lake folders, otherwise storage containers.
+   (The SDKs let `preferredUploadMethod` decide when both are returned; here it is always `Lake`.)
 2. **CSV.** Each Spark partition writes gzipped CSV blobs with the existing serializer.
    - Storage containers: written with the container SAS returned by the service. Each new blob
      takes the container from the current (cached) configuration, so a SAS renewed by the service
