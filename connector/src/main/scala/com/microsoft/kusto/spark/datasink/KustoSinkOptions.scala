@@ -10,7 +10,6 @@ import com.microsoft.kusto.spark.datasink.SchemaAdjustmentMode.{
 }
 import com.microsoft.kusto.spark.datasink.SinkTableCreationMode.SinkTableCreationMode
 import com.microsoft.kusto.spark.datasink.WriteMode.{Transactional, WriteMode}
-import com.microsoft.kusto.spark.datasink.IngestionFormat.IngestionFormat
 import com.microsoft.kusto.spark.utils.{KustoConstants, KustoCustomDebugWriteOptions}
 
 import java.util.UUID
@@ -102,11 +101,6 @@ object KustoSinkOptions extends KustoOptions {
   // OneLake lake folders. The class must have a constructor accepting the options map
   // (CaseInsensitiveMap[String]). Only used when ingest-v2 is enabled.
   val KUSTO_STORAGE_TOKEN_PROVIDER_CLASSPATH: String = newOption("storageTokenProviderClasspath")
-
-  // The ingestion format to use for V2 ingestion. Only used when ingest-v2 is enabled.
-  // Supported values: "csv" (default), "parquet".
-  // "parquet" uses Spark's native Parquet writer for vectorized, columnar ingestion.
-  val KUSTO_INGESTION_FORMAT: String = newOption("ingestionFormat")
 }
 
 object SinkTableCreationMode extends Enumeration {
@@ -122,11 +116,6 @@ object SchemaAdjustmentMode extends Enumeration {
 object WriteMode extends Enumeration {
   type WriteMode = Value
   val Transactional, Queued, KustoStreaming = Value
-}
-
-object IngestionFormat extends Enumeration {
-  type IngestionFormat = Value
-  val CSV, Parquet = Value
 }
 
 final case class WriteOptions(
@@ -150,7 +139,6 @@ final case class WriteOptions(
     maybeIngestionBlobStorage: Option[Array[IngestionStorageParameters]] = None,
     kustoCustomDebugWriteOptions: KustoCustomDebugWriteOptions,
     enableIngestV2: Boolean = false,
-    ingestionFormat: IngestionFormat = IngestionFormat.CSV,
     storageTokenProvider: Option[StorageTokenProvider] = None) {
 
   // Releases before ingest-v2 had only the first 16 fields. The members below keep their JVM
@@ -191,7 +179,6 @@ final case class WriteOptions(
       maybeIngestionBlobStorage,
       kustoCustomDebugWriteOptions,
       false,
-      IngestionFormat.CSV,
       None)
 
   def copy(
@@ -215,7 +202,6 @@ final case class WriteOptions(
       kustoCustomDebugWriteOptions: KustoCustomDebugWriteOptions =
         this.kustoCustomDebugWriteOptions,
       enableIngestV2: Boolean = this.enableIngestV2,
-      ingestionFormat: IngestionFormat = this.ingestionFormat,
       storageTokenProvider: Option[StorageTokenProvider] = this.storageTokenProvider)
       : WriteOptions =
     new WriteOptions(
@@ -236,7 +222,6 @@ final case class WriteOptions(
       maybeIngestionBlobStorage,
       kustoCustomDebugWriteOptions,
       enableIngestV2,
-      ingestionFormat,
       storageTokenProvider)
 
   def copy(
@@ -274,7 +259,6 @@ final case class WriteOptions(
       maybeIngestionBlobStorage,
       kustoCustomDebugWriteOptions,
       enableIngestV2,
-      ingestionFormat,
       storageTokenProvider)
 }
 

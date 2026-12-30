@@ -13,7 +13,6 @@ import com.microsoft.azure.kusto.ingest.v2.source.{BlobSource, CompressionType}
 import com.microsoft.azure.storage.OperationContext
 import com.microsoft.azure.storage.blob.{BlobRequestOptions, CloudBlockBlob}
 import com.microsoft.kusto.spark.datasink.{
-  IngestionFormat,
   RowCSVWriterUtils,
   StorageTokenProvider,
   WriteMode,
@@ -57,7 +56,6 @@ object IngestV2QueuedWriter {
       fullBlob: Boolean): IngestRequestProperties =
     IngestV2RequestProperties.build(
       writeOptions.maybeSparkIngestionProperties,
-      IngestionFormat.CSV,
       forceSkipBatching =
         fullBlob && !writeOptions.kustoCustomDebugWriteOptions.disableFlushImmediately,
       enableTracking = writeOptions.writeMode == WriteMode.Transactional)
@@ -210,11 +208,9 @@ object IngestV2QueuedWriter {
       database: String,
       table: String,
       blobUrls: List[String],
-      props: IngestRequestProperties,
-      format: Format = Format.csv,
-      compression: CompressionType = CompressionType.GZIP): IngestV2SubmittedOperation = {
+      props: IngestRequestProperties): IngestV2SubmittedOperation = {
     val sources: java.util.List[BlobSource] = blobUrls.map { url =>
-      new BlobSource(url, format, UUID.randomUUID(), compression)
+      new BlobSource(url, Format.csv, UUID.randomUUID(), CompressionType.GZIP)
     }.asJava
     val deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(SubmitTimeoutMinutes)
     val response = withSubmitRetries(deadline, s"$database.$table") { left =>

@@ -80,7 +80,7 @@ class IngestV2ParityTests extends AnyFlatSpec with Matchers {
       .toIngestionProperties("db", "table")
       .getAdditionalProperties
       .get("ingestionMapping") shouldBe native
-    IngestV2RequestProperties.unsupportedReason(Some(props), IngestionFormat.CSV) shouldBe defined
+    IngestV2RequestProperties.unsupportedReason(Some(props)) shouldBe defined
 
     // An unreachable DM: the user-prompt authentication must be rejected before any request.
     val coordinates = KustoCoordinates(

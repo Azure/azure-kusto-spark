@@ -8,8 +8,7 @@ import com.microsoft.azure.kusto.ingest.v2.common.models.IngestRequestProperties
 import com.microsoft.azure.kusto.ingest.v2.common.models.mapping.{ColumnMapping, IngestionMapping}
 import com.microsoft.azure.kusto.ingest.v2.common.models.mapping.IngestionMapping.IngestionMappingType
 import com.microsoft.azure.kusto.ingest.v2.models.IngestRequestProperties
-import com.microsoft.kusto.spark.datasink.IngestionFormat.IngestionFormat
-import com.microsoft.kusto.spark.datasink.{IngestionFormat, SparkIngestionProperties}
+import com.microsoft.kusto.spark.datasink.SparkIngestionProperties
 
 import java.time.{OffsetDateTime, ZoneOffset}
 import scala.jdk.CollectionConverters._
@@ -29,15 +28,11 @@ private[v2] object IngestV2RequestProperties {
   private def nonBlank(value: String): Option[String] = Option(value).filter(_.trim.nonEmpty)
 
   /** Why these properties cannot be sent through ingest-v2, if they cannot. */
-  def unsupportedReason(
-      properties: Option[SparkIngestionProperties],
-      format: IngestionFormat): Option[String] =
+  def unsupportedReason(properties: Option[SparkIngestionProperties]): Option[String] =
     properties.flatMap { p =>
       val hasInlineMapping = nonBlank(p.csvMapping).isDefined
       val hasMappingReference = nonBlank(p.csvMappingNameReference).isDefined
-      if (format == IngestionFormat.Parquet && (hasInlineMapping || hasMappingReference)) {
-        Some("a CSV mapping cannot be used with the parquet ingestion format")
-      } else if (hasInlineMapping && hasMappingReference) {
+      if (hasInlineMapping && hasMappingReference) {
         Some("both an inline CSV mapping and a CSV mapping reference are set")
       } else if (hasInlineMapping && parseCsvMapping(p.csvMapping).isEmpty) {
         Some("the inline CSV mapping is not in the form produced by the connector")
@@ -85,10 +80,9 @@ private[v2] object IngestV2RequestProperties {
    */
   def build(
       properties: Option[SparkIngestionProperties],
-      format: IngestionFormat,
       forceSkipBatching: Boolean = false,
       enableTracking: Boolean = true): IngestRequestProperties = {
-    unsupportedReason(properties, format).foreach(r => throw new IllegalArgumentException(r))
+    unsupportedReason(properties).foreach(r => throw new IllegalArgumentException(r))
 
     val builder = IngestRequestPropertiesBuilder.create().withEnableTracking(enableTracking)
     if (forceSkipBatching || properties.exists(_.flushImmediately)) builder.withSkipBatching(true)

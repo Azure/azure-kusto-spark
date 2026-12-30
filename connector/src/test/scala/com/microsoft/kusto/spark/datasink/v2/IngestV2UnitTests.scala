@@ -23,7 +23,6 @@ import com.microsoft.kusto.spark.utils.{
   KustoCustomDebugWriteOptions,
   KustoDataSourceUtils
 }
-import org.apache.hadoop.conf.Configuration
 import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
 import org.scalatest.flatspec.AnyFlatSpec
@@ -63,8 +62,6 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       enableIngestV2: Boolean = true,
       debug: KustoCustomDebugWriteOptions = KustoCustomDebugWriteOptions(),
       props: Option[SparkIngestionProperties] = None,
-      format: IngestionFormat.Value = IngestionFormat.CSV,
-      adjustSchema: SchemaAdjustmentMode.Value = SchemaAdjustmentMode.NoAdjustment,
       userStorage: Option[Array[IngestionStorageParameters]] = None,
       tokenProvider: Option[StorageTokenProvider] = None) =
     WriteOptions(
@@ -72,8 +69,6 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       kustoCustomDebugWriteOptions = debug,
       enableIngestV2 = enableIngestV2,
       maybeSparkIngestionProperties = props,
-      ingestionFormat = format,
-      adjustSchema = adjustSchema,
       maybeIngestionBlobStorage = userStorage,
       storageTokenProvider = tokenProvider)
 
@@ -234,65 +229,6 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     pending.isCancelled shouldBe true
   }
 
-  "Ingest-v2 Parquet fallback" should "reject positional CSV binding that differs from Parquet name binding" in {
-    val target = new com.fasterxml.jackson.databind.ObjectMapper()
-      .readTree("""[{"Name":"a"},{"Name":"b"}]""")
-      .elements()
-      .asScala
-      .toArray
-    val reversed = StructType(Array(StructField("b", StringType), StructField("a", StringType)))
-    val parquet = options(format = IngestionFormat.Parquet)
-    val blankMapping = new SparkIngestionProperties()
-    blankMapping.csvMapping = " "
-    blankMapping.csvMappingNameReference = " "
-    // None: the existing path was chosen while planning (e.g. the configuration could not be read).
-    for {
-      selected <- Seq(Some(IngestionFormat.CSV), None)
-      runtimeFallback <- Seq(false, true)
-      props <- Seq(None, Some(blankMapping))
-    } {
-      an[com.microsoft.kusto.spark.exceptions.SchemaMatchException] should be thrownBy
-        IngestV2WriterOrchestrator.validateCsvFallback(
-          parquet.copy(maybeSparkIngestionProperties = props),
-          selected,
-          reversed,
-          target,
-          runtimeFallback)
-    }
-    an[com.microsoft.kusto.spark.exceptions.SchemaMatchException] should be thrownBy
-      IngestV2WriterOrchestrator.validateCsvFallback(
-        parquet,
-        Some(IngestionFormat.Parquet),
-        reversed,
-        target,
-        runtimeFallback = true)
-    IngestV2WriterOrchestrator.validateCsvFallback(
-      parquet,
-      Some(IngestionFormat.CSV),
-      StructType(reversed.fields.reverse),
-      target)
-    IngestV2WriterOrchestrator.validateCsvFallback(
-      parquet,
-      Some(IngestionFormat.Parquet),
-      reversed,
-      target)
-    IngestV2WriterOrchestrator.validateCsvFallback(
-      parquet.copy(enableIngestV2 = false),
-      None,
-      reversed,
-      target)
-    IngestV2WriterOrchestrator.validateCsvFallback(
-      parquet.copy(writeMode = WriteMode.KustoStreaming),
-      None,
-      reversed,
-      target)
-    IngestV2WriterOrchestrator.validateCsvFallback(
-      parquet.copy(adjustSchema = SchemaAdjustmentMode.GenerateDynamicCsvMapping),
-      None,
-      reversed,
-      target)
-  }
-
   "Ingest-v2 finalization" should "bound the caller's wait without canceling or retrying a possible commit" in {
     val started = new CountDownLatch(1)
     val release = new CountDownLatch(1)
@@ -361,12 +297,10 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       val off = KustoDataSourceUtils
         .parseSinkParameters(
           base - KustoSinkOptions.KUSTO_WRITE_MODE +
-            (KustoDebugOptions.KUSTO_ENABLE_INGEST_V2 -> flag) +
-            (KustoSinkOptions.KUSTO_INGESTION_FORMAT -> "avro"))
+            (KustoDebugOptions.KUSTO_ENABLE_INGEST_V2 -> flag))
         .writeOptions
       off.enableIngestV2 shouldBe false
       off.storageTokenProvider shouldBe None
-      off.ingestionFormat shouldBe IngestionFormat.CSV
     }
     IngestV2WriterOrchestrator
       .plan(coordinates, auth, options(tokenProvider = Some(missing)), config())
@@ -378,32 +312,6 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
         options(tokenProvider = Some(missing)),
         config(uploadMethod = Some("Lake"), lakes = Seq(workspaceLake)))
       .isLeft shouldBe true
-  }
-
-  "ingestionFormat" should "accept only csv or parquet, and parquet only with UTC" in {
-    import java.security.InvalidParameterException
-    import KustoDataSourceUtils.parseIngestionFormat
-    val utc = "UTC"
-    parseIngestionFormat(None, utc, ingestV2Applies = true) shouldBe IngestionFormat.CSV
-    parseIngestionFormat(Some(" "), utc, ingestV2Applies = true) shouldBe IngestionFormat.CSV
-    parseIngestionFormat(Some("CSV"), "Asia/Kolkata", ingestV2Applies = true) shouldBe
-      IngestionFormat.CSV
-    // Unknown ids count as UTC, as in the CSV writer (java.util.TimeZone).
-    Seq("UTC", "Etc/UTC", "GMT", "GMT+00:00", "utc", "not-a-zone").foreach { zone =>
-      parseIngestionFormat(Some(" Parquet "), zone, ingestV2Applies = true) shouldBe
-        IngestionFormat.Parquet
-    }
-    Seq("America/New_York", "Europe/London", "PST", "GMT+05:30").foreach { zone =>
-      an[InvalidParameterException] should be thrownBy
-        parseIngestionFormat(Some("parquet"), zone, ingestV2Applies = true)
-    }
-    val error = the[InvalidParameterException] thrownBy
-      parseIngestionFormat(Some("avro-secret"), utc, ingestV2Applies = true)
-    error.getMessage should not include "avro-secret"
-    // Not checked when ingest-v2 is not used (off, or streaming writes).
-    parseIngestionFormat(Some("avro"), utc, ingestV2Applies = false) shouldBe IngestionFormat.CSV
-    parseIngestionFormat(Some("parquet"), "America/New_York", ingestV2Applies = false) shouldBe
-      IngestionFormat.Parquet
   }
 
   "enableIngestV2" should "be off unless the option is set" in {
@@ -630,31 +538,6 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       "https://h.dfs.x.com/")
   }
 
-  "IngestV2ParquetWriter" should "stage under a unique folder and keep the shared Hadoop settings unchanged" in {
-    val staging = IngestV2ParquetWriter.stagingLocation(lake, "req-1")
-    staging.abfssDir should startWith(
-      "abfss://11111111-2222-3333-4444-555555555555@ws1.z6.dfs.fabric.microsoft.com/item/Files/ingest/spark-ingest-v2/")
-    staging.blobDirUrl should startWith(
-      "https://ws1.z6.blob.fabric.microsoft.com/11111111-2222-3333-4444-555555555555/item/Files/ingest/spark-ingest-v2/")
-    IngestV2ParquetWriter.stagingLocation(lake, "req-1") should not equal staging
-
-    val key = IngestV2ParquetWriter.ValidEndpointsKey
-    val conf = new Configuration(false)
-    IngestV2ParquetWriter.hadoopOptions(conf, staging.abfssDir) shouldBe empty
-    conf.set(key, "dfs.core.windows.net")
-    IngestV2ParquetWriter.hadoopOptions(conf, staging.abfssDir) shouldBe
-      Map(key -> "dfs.core.windows.net,ws1.z6.dfs.fabric.microsoft.com")
-    conf.get(key) shouldBe "dfs.core.windows.net"
-    conf.set(key, "WS1.z6.dfs.fabric.microsoft.com")
-    IngestV2ParquetWriter.hadoopOptions(conf, staging.abfssDir) shouldBe empty
-
-    val spaced = IngestV2ParquetWriter.stagingLocation(s"$lake/my%20folder", "req-1")
-    spaced.abfssDir should include("/my folder/")
-    conf.set(key, "dfs.core.windows.net")
-    IngestV2ParquetWriter.hadoopOptions(conf, spaced.abfssDir) shouldBe
-      Map(key -> "dfs.core.windows.net,ws1.z6.dfs.fabric.microsoft.com")
-  }
-
   "IngestV2RequestProperties" should "convert the connector's CSV mapping and reject anything else" in {
     val columns = IngestV2RequestProperties.parseCsvMapping(mapping).get.asScala
     columns.map(_.getColumnName) shouldBe Seq("Id", "Name")
@@ -667,18 +550,16 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
   }
 
   it should "report settings that ingest-v2 cannot honour" in {
-    def reason(p: SparkIngestionProperties, f: IngestionFormat.Value = IngestionFormat.CSV) =
-      IngestV2RequestProperties.unsupportedReason(Some(p), f)
+    def reason(p: SparkIngestionProperties) =
+      IngestV2RequestProperties.unsupportedReason(Some(p))
     reason(new SparkIngestionProperties(csvMapping = mapping)) shouldBe None
     reason(
       new SparkIngestionProperties(
         csvMapping = mapping,
         csvMappingNameReference = "m")) should not be empty
-    reason(
-      new SparkIngestionProperties(csvMappingNameReference = "m"),
-      IngestionFormat.Parquet) should not be empty
+    reason(new SparkIngestionProperties(csvMappingNameReference = "m")) shouldBe None
     reason(new SparkIngestionProperties(csvMapping = """{"x":1}""")) should not be empty
-    IngestV2RequestProperties.unsupportedReason(None, IngestionFormat.Parquet) shouldBe None
+    IngestV2RequestProperties.unsupportedReason(None) shouldBe None
   }
 
   it should "carry the user's ingestion properties" in {
@@ -690,7 +571,7 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       ingestIfNotExists = List("i").asJava,
       creationTime = created,
       csvMappingNameReference = "map")
-    val built = IngestV2RequestProperties.build(Some(props), IngestionFormat.CSV)
+    val built = IngestV2RequestProperties.build(Some(props))
     built.getEnableTracking shouldBe true
     Option(built.getSkipBatching).exists(_.booleanValue()) shouldBe false
     built.getTags.asScala should contain allOf ("drop-by:d", "ingest-by:i", "a")
@@ -698,10 +579,10 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     built.getCreationTime shouldBe OffsetDateTime.ofInstant(created, ZoneOffset.UTC)
     built.getIngestionMappingReference shouldBe "map"
     IngestV2RequestProperties
-      .build(None, IngestionFormat.CSV, forceSkipBatching = true)
+      .build(None, forceSkipBatching = true)
       .getSkipBatching shouldBe true
     IngestV2RequestProperties
-      .build(None, IngestionFormat.CSV, enableTracking = false)
+      .build(None, enableTracking = false)
       .getEnableTracking shouldBe false
   }
 
@@ -724,7 +605,7 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
         csvMapping = if (mappingKind == "inline") mapping else null,
         csvMappingNameReference = if (mappingKind == "named") "named mapping" else null)
       val legacy = properties.toIngestionProperties("db", "table")
-      val v2 = IngestV2RequestProperties.build(Some(properties), IngestionFormat.CSV)
+      val v2 = IngestV2RequestProperties.build(Some(properties))
       Option(v2.getSkipBatching).exists(_.booleanValue()) shouldBe legacy.getFlushImmediately
       val legacyTags = values(legacy.getAdditionalTags) ++
         values(legacy.getIngestByTags).map("ingest-by:" + _) ++
@@ -780,24 +661,10 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       config(ingestionMethod = Some("Rest"), blobs = Seq.empty)).isLeft shouldBe true
     plan(options(), lakeConfig).left.get should include("storage token provider")
     plan(
-      options(
-        format = IngestionFormat.Parquet,
-        adjustSchema = SchemaAdjustmentMode.GenerateDynamicCsvMapping),
-      lakeConfig).isLeft shouldBe true
-    plan(
       options(props = Some(
         new SparkIngestionProperties(
           csvMapping = mapping,
           csvMappingNameReference = "m")))).isLeft shouldBe true
-  }
-
-  it should "write CSV when parquet is asked for but only storage containers exist" in {
-    IngestV2WriterOrchestrator.effectiveFormat(
-      IngestionFormat.Parquet,
-      UploadTargets(Seq(storage), isLake = false)) shouldBe IngestionFormat.CSV
-    IngestV2WriterOrchestrator.effectiveFormat(
-      IngestionFormat.Parquet,
-      UploadTargets(Seq(lake), isLake = true)) shouldBe IngestionFormat.Parquet
   }
 
   "IngestV2SubmittedOperation" should "be serializable, since it is sent from executors to the driver" in {
@@ -973,12 +840,6 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       ownsStagingTable = true,
       cancelled) shouldBe
       false
-  }
-
-  "IngestV2ParquetWriter.tooLarge" should "reject a file above the service limit before submitting" in {
-    IngestV2ParquetWriter.tooLarge(Seq("a" -> 10L, "b" -> 100L), 100L) shouldBe None
-    IngestV2ParquetWriter.tooLarge(Seq("a" -> 10L, "b" -> 101L), 100L).get should
-      (include("'b'") and include("repartition"))
   }
 
   "IngestV2QueuedWriter" should "resubmit only when the service cannot have accepted the request" in {

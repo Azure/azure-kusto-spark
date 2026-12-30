@@ -9,7 +9,6 @@ import com.microsoft.kusto.spark.KustoTestUtils.getSystemTestOptions
 import com.microsoft.kusto.spark.common.KustoDebugOptions
 import com.microsoft.kusto.spark.datasink.v2.IngestV2TestHooks
 import com.microsoft.kusto.spark.datasink.{
-  IngestionFormat,
   KustoSinkOptions,
   KustoWriter,
   SchemaAdjustmentMode,
@@ -17,7 +16,6 @@ import com.microsoft.kusto.spark.datasink.{
   SparkIngestionProperties,
   WriteMode
 }
-import com.microsoft.kusto.spark.exceptions.SchemaMatchException
 import com.microsoft.kusto.spark.utils.KustoQueryUtils
 import org.apache.spark.sql._
 import org.apache.spark.sql.functions._
@@ -34,7 +32,6 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable
 import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, Future}
-import scala.util.Try
 
 /**
  * End-to-end tests for the ingest-v2 write path (hidden `enableIngestV2` option).
@@ -455,20 +452,6 @@ class KustoSinkIngestV2E2E extends AnyFlatSpec with BeforeAndAfterAll {
     assertIds(table, 0, 5000)
   }
 
-  it should "write Parquet to lake folders, and CSV when the service gives storage containers" taggedAs KustoE2E in {
-    val table = newTable("parquet_requested")
-    IngestV2TestHooks.lastWrite = None
-    write(
-      ids(0, 1000, 4),
-      table,
-      WriteMode.Transactional,
-      extra = Map(KustoSinkOptions.KUSTO_INGESTION_FORMAT -> "parquet"))
-    assertIds(table, 0, 1000)
-    val (format, toLakeFolders) =
-      IngestV2TestHooks.lastWrite.getOrElse(fail("the write did not use ingest-v2"))
-    assert(format == (if (toLakeFolders) IngestionFormat.Parquet else IngestionFormat.CSV))
-  }
-
   it should "leave streaming writes on the existing path" taggedAs KustoE2E in {
     val table = newTable("streaming")
     write(ids(0, 500, 2), table, WriteMode.KustoStreaming)
@@ -542,39 +525,4 @@ class KustoSinkIngestV2E2E extends AnyFlatSpec with BeforeAndAfterAll {
     assert(rows > 0 && rows <= 1000, s"unexpected row count $rows")
     assert(queryLong(s"['$table'] | summarize count_distinct(id)") == rows, "duplicate rows")
   }
-
-  it should "bind Parquet columns by name, and refuse reordered columns when CSV is written" taggedAs KustoE2E in {
-    val table = newTable("parquet_reordered")
-    mgmt(s".create table ['$table'] (id:long, name:string, amount:real)")
-    IngestV2TestHooks.lastWrite = None
-    val reordered = ids(0, 1000, 4)
-      .select(col("name"), (col("id") * 2).cast(DoubleType).as("amount"), col("id"))
-    val result = Try(
-      write(
-        reordered,
-        table,
-        WriteMode.Transactional,
-        extra = Map(
-          KustoSinkOptions.KUSTO_INGESTION_FORMAT -> "parquet",
-          KustoSinkOptions.KUSTO_TABLE_CREATE_OPTIONS -> SinkTableCreationMode.FailIfNotExist.toString)))
-    IngestV2TestHooks.lastWrite match {
-      case Some((IngestionFormat.Parquet, true)) =>
-        // Lake folders: Parquet columns are matched by name.
-        result.get
-        assertIds(table, 0, 1000)
-        assert(
-          queryLong(
-            s"['$table'] | where name != strcat('value-', id) or amount != id * 2 | count") == 0,
-          "columns were bound by position")
-      case other =>
-        // Storage containers: CSV binds by position, so the reordered DataFrame is refused before
-        // anything is written.
-        assert(other.forall(_._1 == IngestionFormat.CSV), s"unexpected write $other")
-        assert(
-          result.failed.toOption.exists(_.isInstanceOf[SchemaMatchException]),
-          s"expected a schema mismatch, got $result")
-        assert(count(table) == 0)
-    }
-  }
-
 }

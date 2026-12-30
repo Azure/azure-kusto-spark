@@ -11,6 +11,7 @@ import com.microsoft.kusto.spark.datasink.v2.{
   IngestV2WriterOrchestrator
 }
 import com.microsoft.kusto.spark.utils.{KustoDataSourceUtils => KDSU}
+import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.scalatest.flatspec.AnyFlatSpec
 
 /**
@@ -19,14 +20,18 @@ import org.scalatest.flatspec.AnyFlatSpec
  */
 class KustoSinkAutoDetectionE2E extends AnyFlatSpec {
   private lazy val connection = getSystemTestOptions
+  // Spark passes options as a CaseInsensitiveMap, and token providers are looked up by that type.
   private def parameters(enabled: Boolean) = KDSU.parseSinkParameters(
-    Map(
-      KustoSinkOptions.KUSTO_CLUSTER -> connection.cluster,
-      KustoSinkOptions.KUSTO_DATABASE -> connection.database,
-      KustoSinkOptions.KUSTO_TABLE -> "IngestV2Routing",
-      KustoSinkOptions.KUSTO_ACCESS_TOKEN -> connection.accessToken,
-      KustoSinkOptions.KUSTO_INGESTION_FORMAT -> "parquet",
-      KustoDebugOptions.KUSTO_ENABLE_INGEST_V2 -> enabled.toString))
+    CaseInsensitiveMap(
+      Map(
+        KustoSinkOptions.KUSTO_CLUSTER -> connection.cluster,
+        KustoSinkOptions.KUSTO_DATABASE -> connection.database,
+        KustoSinkOptions.KUSTO_TABLE -> "IngestV2Routing",
+        KustoSinkOptions.KUSTO_ACCESS_TOKEN -> connection.accessToken,
+        // Needed for the plan to accept OneLake uploads; never called, nothing is written here.
+        KustoSinkOptions.KUSTO_STORAGE_TOKEN_PROVIDER_CLASSPATH ->
+          "com.microsoft.kusto.spark.datasink.v2.IngestV2DeferredStorageTestProvider",
+        KustoDebugOptions.KUSTO_ENABLE_INGEST_V2 -> enabled.toString)))
 
   "Ingest-v2 routing" should "require explicit opt-in even on a v2-enabled service" taggedAs KustoE2E in {
     val sink = parameters(enabled = false)

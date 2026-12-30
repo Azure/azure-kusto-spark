@@ -135,8 +135,7 @@ object KustoWriter {
         writeOptions,
         crp,
         None,
-        tmpTableSuffix,
-        runtimeFallback = true)
+        tmpTableSuffix)
     } catch {
       case retryFailure: Throwable =>
         retryFailure.addSuppressed(fallback)
@@ -206,8 +205,7 @@ object KustoWriter {
       writeOptions: WriteOptions,
       crp: ClientRequestProperties,
       ingestV2Plan: Option[v2.IngestV2WriterOrchestrator.Plan],
-      tmpTableSuffix: String,
-      runtimeFallback: Boolean = false): Unit = {
+      tmpTableSuffix: String): Unit = {
     val batchIdIfExists = batchId.map(b => s"${b.toString}").getOrElse("")
     val kustoClient = KustoClientCache.getClient(
       tableCoordinates.clusterUrl,
@@ -241,13 +239,6 @@ object KustoWriter {
       schemaShowCommandResult.getData.asScala
         .map(c => objectMapper.readTree(c.get(0).toString))
         .toArray
-
-    v2.IngestV2WriterOrchestrator.validateCsvFallback(
-      writeOptions,
-      ingestV2Plan.map(_.format),
-      data.schema,
-      targetSchema,
-      runtimeFallback)
 
     KustoIngestionUtils.adjustSchema(
       writeOptions.writeMode,

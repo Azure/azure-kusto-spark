@@ -40,9 +40,9 @@ Table creation, schema adjustment, staging tables, ingestion properties, `pollin
 before extents are moved. Streaming writes, `ensureNoDuplicatedBlobs`, a user-provided ingestion
 storage, unsupported CSV mappings and authentication types that ingest-v2 cannot use (such as
 user-prompt authentication) keep the existing path, decided before any table is created.
-Parquet is used only with OneLake lake folders; otherwise the write uses CSV. If a synchronous
-transactional write times out or the extent move fails after it started, the commit may still
-complete: check the destination before retrying. See
+Data is written as gzipped CSV, as on the existing path. If a synchronous transactional write
+times out or the extent move fails after it started, the commit may still complete: check the
+destination before retrying. See
 [docs/INGEST_V2_SPECS_AND_INTEGRATION.md](docs/INGEST_V2_SPECS_AND_INTEGRATION.md).
 
 ### Linking 
