@@ -14,7 +14,8 @@ import com.microsoft.kusto.spark.utils.{
 }
 import org.apache.spark.util.CollectionAccumulator
 import org.mockito.ArgumentMatchers.{any, eq => eqTo}
-import org.mockito.Mockito.{inOrder, mock, never, times, verify, when}
+import org.mockito.MockMakers
+import org.mockito.Mockito.{inOrder, mock, never, times, verify, when, withSettings}
 import org.mockito.stubbing.OngoingStubbing
 import org.scalatest.flatspec.AnyFlatSpec
 
@@ -26,9 +27,13 @@ class FinalizeHelperTest extends AnyFlatSpec {
   private val stagingTable = "staging"
   private val crp = new ClientRequestProperties
 
+  // Mockito's default inline mock maker cannot mock these types on Java 21.
+  private def subclassMock[T](mockedType: Class[T]): T =
+    mock(mockedType, withSettings().mockMaker(MockMakers.SUBCLASS))
+
   private class Fixture(userTempTableName: Option[String] = None) {
-    val client: ExtendedKustoClient = mock(classOf[ExtendedKustoClient])
-    val ingestion: IngestionResult = mock(classOf[IngestionResult])
+    val client: ExtendedKustoClient = subclassMock(classOf[ExtendedKustoClient])
+    val ingestion: IngestionResult = subclassMock(classOf[IngestionResult])
     private val status = new IngestionStatus
     status.status = OperationStatus.Succeeded
     when(ingestion.getIngestionStatusCollection).thenReturn(Collections.singletonList(status))
