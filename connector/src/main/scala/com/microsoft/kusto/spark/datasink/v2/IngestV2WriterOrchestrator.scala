@@ -4,9 +4,16 @@
 package com.microsoft.kusto.spark.datasink.v2
 
 import com.microsoft.azure.kusto.data.ClientRequestProperties
+import com.fasterxml.jackson.databind.JsonNode
 import com.microsoft.kusto.spark.authentication.KustoAuthentication
 import com.microsoft.kusto.spark.common.KustoCoordinates
-import com.microsoft.kusto.spark.datasink.{WriteMode, WriteOptions}
+import com.microsoft.kusto.spark.datasink.IngestionFormat.IngestionFormat
+import com.microsoft.kusto.spark.datasink.{
+  IngestionFormat,
+  SchemaAdjustmentMode,
+  WriteMode,
+  WriteOptions
+}
 import com.microsoft.kusto.spark.utils.CslCommandsGenerator.{
   generateTableAlterAutoDeletePolicy,
   generateTableAlterMergePolicyCommand
@@ -16,6 +23,7 @@ import com.microsoft.kusto.spark.utils.{
   ContainerProvider,
   ExtendedKustoClient,
   KustoClientCache,
+  KustoIngestionUtils,
   KustoConstants => KCONST,
   KustoDataSourceUtils => KDSU
 }
@@ -23,6 +31,7 @@ import org.apache.http.client.utils.URIBuilder
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.types.StructType
 
 import java.net.URI
 import java.time.{Duration, Instant}
@@ -55,6 +64,7 @@ object IngestV2WriterOrchestrator {
       dmUrl: String,
       config: IngestionConfig,
       targets: UploadTargets,
+      format: IngestionFormat,
       authentication: KustoAuthentication)
 
   /** State prepared by KustoWriter for this write. */
@@ -97,23 +107,30 @@ object IngestV2WriterOrchestrator {
       Try(config.selectUploadTargets()) match {
         case Failure(e) => Left(IngestV2Redaction.redact(e.getMessage))
         case Success(targets) =>
+          val format = effectiveFormat(writeOptions.ingestionFormat, targets)
+          val generatesCsvMapping =
+            writeOptions.adjustSchema == SchemaAdjustmentMode.GenerateDynamicCsvMapping ||
+              debug.addSourceLocationTransform
           val untrustedLakeFolder =
             if (targets.isLake) targets.paths.find(p => !isTrustedLakeFolder(p)) else None
           if (untrustedLakeFolder.isDefined) {
             Left(
               "the service returned a lake folder that is not on a known OneLake host: " +
                 Try(new URI(untrustedLakeFolder.get).getHost).getOrElse("<invalid URL>"))
-          } else if (targets.isLake && writeOptions.storageTokenProvider.isEmpty) {
+          } else if (format == IngestionFormat.CSV && targets.isLake && writeOptions.storageTokenProvider.isEmpty) {
             Left(
               "the service asks for OneLake uploads but no storage token provider " +
                 "(storageTokenProviderClasspath) is configured")
+          } else if (format == IngestionFormat.Parquet && generatesCsvMapping) {
+            Left("a generated CSV mapping cannot be used with the parquet ingestion format")
           } else {
             IngestV2RequestProperties.unsupportedReason(
-              writeOptions.maybeSparkIngestionProperties) match {
+              writeOptions.maybeSparkIngestionProperties,
+              format) match {
               case Some(reason) => Left(reason)
               case None =>
                 Try {
-                  if (targets.isLake) {
+                  if (format == IngestionFormat.CSV && targets.isLake) {
                     writeOptions.storageTokenProvider.foreach {
                       case provider: LazyStorageTokenProvider => provider.initialize()
                       case _ =>
@@ -126,7 +143,7 @@ object IngestV2WriterOrchestrator {
                   case Failure(e) =>
                     Left(
                       s"could not create the ingest-v2 client: ${IngestV2Redaction.describe(e)}")
-                  case Success(_) => Right(Plan(dm, config, targets, authentication))
+                  case Success(_) => Right(Plan(dm, config, targets, format, authentication))
                 }
             }
           }
@@ -155,6 +172,46 @@ object IngestV2WriterOrchestrator {
       }
     }
 
+  /** Parquet is written with Spark's writer over abfss, which only works for lake folders. */
+  private[v2] def effectiveFormat(
+      requested: IngestionFormat,
+      targets: UploadTargets): IngestionFormat =
+    if (requested == IngestionFormat.Parquet && !targets.isLake) {
+      KDSU.logWarn(
+        myName,
+        "The parquet ingestion format needs OneLake lake folders, but the service returned " +
+          "storage containers; writing CSV instead")
+      IngestionFormat.CSV
+    } else {
+      requested
+    }
+
+  /**
+   * Parquet columns are matched by name, CSV columns by position. When Parquet was asked for but
+   * the data is written as CSV (the plan chose CSV, the existing path is used, or ingest-v2 fell
+   * back at run time), the DataFrame columns must be in the table's order.
+   */
+  private[kusto] def validateCsvFallback(
+      options: WriteOptions,
+      selected: Option[IngestionFormat],
+      sourceSchema: StructType,
+      targetSchema: Array[JsonNode],
+      runtimeFallback: Boolean = false): Unit = {
+    def blank(value: String) = Option(value).forall(_.trim.isEmpty)
+    val identityMapping =
+      options.adjustSchema == SchemaAdjustmentMode.NoAdjustment &&
+        !options.kustoCustomDebugWriteOptions.addSourceLocationTransform &&
+        options.maybeSparkIngestionProperties.forall { properties =>
+          blank(properties.csvMapping) && blank(properties.csvMappingNameReference)
+        }
+    val changesBinding = !selected.contains(IngestionFormat.Parquet) || runtimeFallback
+    if (options.enableIngestV2 && options.writeMode != WriteMode.KustoStreaming &&
+      options.ingestionFormat == IngestionFormat.Parquet &&
+      changesBinding && identityMapping && targetSchema.nonEmpty) {
+      KustoIngestionUtils.forceAdjustSchema(sourceSchema, targetSchema)
+    }
+  }
+
   /**
    * @param onAsyncFallback
    *   called (inside the background task) when an asynchronous write must be repeated on the
@@ -168,7 +225,7 @@ object IngestV2WriterOrchestrator {
     KDSU.logInfo(
       myName,
       s"Writing to '${ctx.coordinates.database}.${ctx.coordinates.table.get}' with ingest-v2 " +
-        s"(mode: ${options.writeMode}, upload: ${plan.targets}), " +
+        s"(mode: ${options.writeMode}, format: ${plan.format}, upload: ${plan.targets}), " +
         s"requestId: ${options.requestId} ${ctx.batchIdIfExists}")
     if (options.isAsync) {
       IngestV2Async
@@ -372,46 +429,67 @@ object IngestV2WriterOrchestrator {
     val database = ctx.coordinates.database
     val transactional = options.writeMode == WriteMode.Transactional
     val table = if (transactional) ctx.tmpTableName else ctx.coordinates.table.get
+    IngestV2TestHooks.lastWrite = Some((plan.format, plan.targets.isLake))
 
-    val dmUrl = plan.dmUrl
-    val authentication = plan.authentication
-    val targets = plan.targets
-    val maxBlobsPerBatch = plan.config.maxBlobsPerBatch
-    val maxDataSize = plan.config.maxDataSizeBytes
-    val maxBlobSize = math.min(options.batchLimit.toLong * KCONST.OneMegaByte, maxDataSize)
-    val schema = ctx.data.schema
-    val batchId = ctx.batchIdIfExists
-    val rdd = ctx.data.queryExecution.toRdd
-    val results = rdd.sparkContext.collectionAccumulator[IngestV2SubmittedOperation]
-    val submittedCount = rdd.sparkContext.longAccumulator
-    markSubmitted()
-    rdd.foreachPartition { rows: Iterator[InternalRow] =>
-      if (rows.hasNext) {
-        val operations = IngestV2Redaction.sanitizingErrors {
-          IngestV2ClientCache.withClient(dmUrl, authentication, options.timeout) { client =>
-            IngestV2QueuedWriter.ingestPartition(
-              rows,
-              schema,
+    if (plan.format == IngestionFormat.Parquet) {
+      val operations =
+        IngestV2ClientCache.withClient(plan.dmUrl, plan.authentication, options.timeout) {
+          client =>
+            IngestV2ParquetWriter.ingestDataFrame(
+              ctx.data,
               database,
               table,
               client,
-              targets,
-              maxBlobsPerBatch,
-              maxBlobSize,
-              maxDataSize,
+              // Spark writes all files of one write into one folder; writes are spread over folders.
+              plan.targets.pathFor(options.requestId.hashCode),
+              plan.config.maxBlobsPerBatch,
+              plan.config.maxDataSizeBytes,
               options,
-              batchId,
-              new CachedIngestionConfigSource(dmUrl, authentication))
+              markSubmitted,
+              new CachedIngestionConfigSource(plan.dmUrl, plan.authentication))
+        }
+      Submitted(if (transactional) operations else Nil, operations.size.toLong)
+    } else {
+      val dmUrl = plan.dmUrl
+      val authentication = plan.authentication
+      val targets = plan.targets
+      val maxBlobsPerBatch = plan.config.maxBlobsPerBatch
+      val maxDataSize = plan.config.maxDataSizeBytes
+      val maxBlobSize = math.min(options.batchLimit.toLong * KCONST.OneMegaByte, maxDataSize)
+      val schema = ctx.data.schema
+      val batchId = ctx.batchIdIfExists
+      val rdd = ctx.data.queryExecution.toRdd
+      val results = rdd.sparkContext.collectionAccumulator[IngestV2SubmittedOperation]
+      val submittedCount = rdd.sparkContext.longAccumulator
+      markSubmitted()
+      rdd.foreachPartition { rows: Iterator[InternalRow] =>
+        if (rows.hasNext) {
+          val operations = IngestV2Redaction.sanitizingErrors {
+            IngestV2ClientCache.withClient(dmUrl, authentication, options.timeout) { client =>
+              IngestV2QueuedWriter.ingestPartition(
+                rows,
+                schema,
+                database,
+                table,
+                client,
+                targets,
+                maxBlobsPerBatch,
+                maxBlobSize,
+                maxDataSize,
+                options,
+                batchId,
+                new CachedIngestionConfigSource(dmUrl, authentication))
+            }
+          }
+          submittedCount.add(operations.size.toLong)
+          if (transactional) operations.foreach(results.add)
+          if (operations.nonEmpty && IngestV2TestHooks.failAfterSubmit) {
+            throw new IllegalStateException("test hook: failing after a submission was accepted")
           }
         }
-        submittedCount.add(operations.size.toLong)
-        if (transactional) operations.foreach(results.add)
-        if (operations.nonEmpty && IngestV2TestHooks.failAfterSubmit) {
-          throw new IllegalStateException("test hook: failing after a submission was accepted")
-        }
       }
+      Submitted(results.value.asScala.toList, submittedCount.value)
     }
-    Submitted(results.value.asScala.toList, submittedCount.value)
   }
 
   /**

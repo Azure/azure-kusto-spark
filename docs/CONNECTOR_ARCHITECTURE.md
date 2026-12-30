@@ -124,7 +124,8 @@ FinalizeHelper (Transactional mode only)
 
 ### 3.3 CSV Serialization (`RowCSVWriterUtils`)
 
-All data is serialized to CSV format before ingestion:
+Data is serialized to CSV format before ingestion, except ingest-v2 writes with `ingestionFormat=Parquet`
+(see `INGEST_V2_SPECS_AND_INTEGRATION.md`):
 - **Primitives**: direct string representation
 - **Binary**: Base64 encoded
 - **Timestamps/Dates**: ISO format
@@ -405,7 +406,7 @@ Key defaults:
 | **Single blob per partition** | Each Spark partition produces one blob (or splits at `batchLimit * 1MB`) | No parallelism within a partition |
 | **Synchronous extent movement** | `moveExtents` is blocking with adaptive backoff | Can take minutes for large ingestions |
 | **Polling-based ingestion status** | `verifyAsyncCommandCompletion` polls `.show operations` in a loop | Extra cluster load + wait time |
-| **No Parquet/columnar ingestion** | Always uses CSV format for ingestion | CSV is slower to parse than Parquet/Avro |
+| **Parquet ingestion is limited** | CSV is used except for ingest-v2 writes to OneLake with `ingestionFormat=Parquet` | CSV is slower to parse than Parquet/Avro |
 | **GZip compression per partition** | Each partition compresses independently | No shared compression dictionary |
 
 #### Read Path
@@ -433,7 +434,7 @@ Key defaults:
 |---|---------------|--------|---------|
 | 1 | **Adopt ingest-v2 managed streaming** | High | Automatic streaming→queued fallback, no blob for small batches, REST-based status tracking |
 | 2 | **Pipeline blob upload + ingestion** | Medium | Start ingesting blob N while uploading blob N+1 (async pipeline) |
-| 3 | **Support Parquet/Avro ingestion format** | Medium | Faster server-side parsing, better compression, schema preservation |
+| 3 | **Support Parquet/Avro on every write path** (Parquet exists only for ingest-v2 writes to OneLake) | Medium | Faster server-side parsing, better compression, schema preservation |
 | 4 | **Vectorized CSV serialization** | Medium | Batch-encode columns instead of row-by-row |
 | 5 | **Add range partitioning for reads** | Medium | Better data locality, fewer exports for filtered queries |
 

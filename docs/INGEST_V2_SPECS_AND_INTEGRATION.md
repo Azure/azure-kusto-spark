@@ -13,6 +13,7 @@ The path is **off by default**. Open-source users keep the existing ingestion pa
 |---|---|---|
 | `enableIngestV2` (hidden) | `false` | Allows the write to use ingest-v2 when the service asks for it. Set by the Fabric connector wrapper, the same way the read side sets `enableExportStorageApi`. |
 | `storageTokenProviderClasspath` | none | Class implementing `com.microsoft.kusto.spark.datasink.StorageTokenProvider`. It returns the token used to upload CSV files to OneLake. Loaded only when `enableIngestV2` is `true`. It needs a constructor that takes the options map, like `tokenProviderClasspath`. |
+| `ingestionFormat` | `CSV` | `CSV` or `Parquet` (any case). Parquet is only used with OneLake lake folders (see 5). When ingest-v2 may be used, any other value is rejected, and `Parquet` requires the `timeZone` option to be UTC because Parquet stores timestamps in UTC. |
 
 ## 2. Which path a write takes
 
@@ -45,12 +46,13 @@ Settings that keep the existing path:
 - a user-provided ingestion storage (`ingestionStorage`)
 - `ensureNoDuplicatedBlobs`
 - an authentication ingest-v2 cannot use (for example user-prompt authentication)
-- the service returned lake folders but no `storageTokenProviderClasspath` is configured
+- the service returned lake folders but no `storageTokenProviderClasspath` is configured (CSV)
 - both an inline CSV mapping and a mapping reference
 - an inline CSV mapping not in the connector's JSON form (`columnName`, `columnType`, `properties`)
 - a lake folder that is not `https` on a known OneLake host: the hosts already trusted by the
   read side (`ContainerProvider.isSupportedApiOneLakeHost`), or a Private Link workspace host `{workspaceid}.z{xy}.{dfs|blob|onelake}.fabric.microsoft.com`
   (with an optional environment prefix such as `daily-`). Tokens are never sent to other hosts.
+- Parquet together with any CSV mapping, `GenerateDynamicCsvMapping` or `addSourceLocationTransform`
 
 ## 3. What ingest-v2 does
 
@@ -85,14 +87,18 @@ exactly as in the existing path. Only the "upload and ingest" step changes.
      twice (reusing the source ids does not make the service skip duplicates). Such failures,
      certificate failures and any other answer read in full from the service fail the task.
      Nothing is resent once the task is cancelled.
-3. **Ingestion properties.** `skipBatching`, drop-by/ingest-by/additional tags, `creationTime`,
+3. **Parquet (OneLake only).** Spark writes the DataFrame over `abfss` into a new folder
+   `spark-ingest-v2/<requestId>/<uuid>` under the lake folder, then the files are submitted in
+   groups. The shared Spark/Hadoop configuration is not changed. Timestamps are written as UTC
+   instants, so Parquet requires `timeZone` to be UTC (CSV writes them in `timeZone`).
+4. **Ingestion properties.** `skipBatching`, drop-by/ingest-by/additional tags, `creationTime`,
    the mapping reference and the inline mapping are sent. `ingestIfNotExists` is checked by the
    connector (see section 5), not sent with the blobs.
    Tracking is turned on only for transactional writes, which need the status; queued writes
    do not ask for it, like the existing path.
-4. **Queued mode** returns once all blobs are submitted, like the existing path. Operations are
+5. **Queued mode** returns once all blobs are submitted, like the existing path. Operations are
    counted on the driver, not collected, so large writes do not grow driver memory.
-5. **Transactional mode** waits for every operation, using one deadline for all of them
+6. **Transactional mode** waits for every operation, using one deadline for all of them
    (`timeout`). Status is read in parallel groups of 32; the write fails as soon as a group shows
    a failed or canceled blob or a permanent error (HTTP 400/401/403). An operation the service
    does not know yet (404 or all counts zero) is retried, but fails after 15 minutes.
@@ -115,7 +121,7 @@ exactly as in the existing path. Only the "upload and ingest" step changes.
    Cleanup failures are logged and never replace the original error. A staging table the user
    named (`tempTableName`) is kept after a failed write, like the existing path. Once the data
    has been moved, failing to drop the staging table is only logged and the write succeeds.
-6. **Async mode** (`isAsync`) runs the same steps in the background, without the synchronous
+7. **Async mode** (`isAsync`) runs the same steps in the background, without the synchronous
    `timeout` on the finish, and only logs errors. Background work inherits the caller's Spark job
    group, scheduler pool, local properties and context class loader.
 
@@ -138,8 +144,12 @@ too, the ingest-v2 error is attached to it as a suppressed exception.
 ## 5. Known limits
 
 - **Streaming** writes always use the existing path.
-- **CSV only.** Data is sent as gzipped CSV, as on the existing path. Writing Parquet is planned as
-  a separate change.
+- **Parquet** needs OneLake lake folders. With storage containers the write falls back to CSV with
+  a warning (the CSV fallback is refused when Spark's name binding and the CSV positional binding
+  could differ). Parquet files are written over `abfss` with the Spark runtime's OneLake
+  credentials, not with a SAS, so service
+  containers whose SAS only allows writing (`sp=w`) are never used by Spark's Parquet writer; CSV
+  uploads to such containers only need write access.
 - **Staged files** in OneLake are not deleted by the connector. Neither the service nor the .NET
   SDK deletes them; folder retention should be managed on the Fabric side.
 - **Spark task retries** can submit a partition's data twice: blobs submitted by a failed task
@@ -176,8 +186,9 @@ too, the ingest-v2 error is attached to it as a suppressed exception.
   write that ends up on the existing path, and table commands never carry it.
 - **Private Link headers.** No extra S2S actor header is sent; the SDK makes it optional. Tested
   without it on a Fabric workspace with workspace Private Link (Fabric Runtime 2.0, daily
-  environment): queued and transactional writes each loaded 10,000 of 10,000 rows. Other Private
-  Link setups (tenant Private Link, outbound access protection) were not tested.
+  environment): queued CSV, transactional CSV and Parquet writes each loaded 10,000 of 10,000
+  rows. Other Private Link setups (tenant Private Link, outbound access protection) were not
+  tested.
 
 ## 6. Classes (`com.microsoft.kusto.spark.datasink.v2`)
 
@@ -187,6 +198,7 @@ too, the ingest-v2 error is attached to it as a suppressed exception.
 | `IngestionConfig`, `UploadTargets` | Routing decision and target selection. Never prints URLs. |
 | `IngestV2WriterOrchestrator` | Plan, run, fallback rules, transactional finish. |
 | `IngestV2QueuedWriter` | Per-partition CSV upload and submit. `LakeFolderLocation` parsing. |
+| `IngestV2ParquetWriter` | Parquet staging over `abfss` and submit. |
 | `IngestV2RequestProperties` | Maps `SparkIngestionProperties` to ingest-v2 properties. |
 | `IngestV2StatusTracker` | Waits for operations with one shared deadline. |
 | `IngestV2ClientCache`, `IngestV2ClientProvider` | Cached queued ingest clients. |
@@ -197,4 +209,5 @@ too, the ingest-v2 error is attached to it as a suppressed exception.
 
 1. Set `enableIngestV2=true` for writes.
 2. Set `storageTokenProviderClasspath` to a provider that returns a OneLake storage token.
-3. Validate on a Private Link workspace in both queued and transactional modes.
+3. Validate on a Private Link workspace in both queued and transactional modes, and with
+   `ingestionFormat=Parquet`.

@@ -13,6 +13,7 @@ Tags are created as `v4.2_{version}` (Spark 4.2 / master), `v4.0_{version}` (Spa
 
 ### Added
 - Ingest-v2 write path for queued and transactional writes, used when the hidden `enableIngestV2` option is set and the service asks for REST ingestion and OneLake uploads (for Fabric Private Link). Off by default; streaming writes are unchanged. See `docs/INGEST_V2_SPECS_AND_INTEGRATION.md`
+- Parquet for ingest-v2 writes to OneLake (`ingestionFormat=Parquet`). CSV stays the default. Needs a UTC `timeZone`; without OneLake lake folders the write uses CSV
 
 ### Fixed
 - None
