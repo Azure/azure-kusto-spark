@@ -14,7 +14,8 @@ import com.microsoft.kusto.spark.authentication.{
   AadApplicationAuthentication,
   KustoAccessTokenAuthentication,
   KustoAuthentication,
-  KustoTokenProviderAuthentication
+  KustoTokenProviderAuthentication,
+  KustoUserPromptAuthentication
 }
 import com.microsoft.kusto.spark.common.{KustoCoordinates, KustoDebugOptions}
 import com.microsoft.kusto.spark.datasink._
@@ -429,6 +430,31 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       options(writeMode = WriteMode.KustoStreaming)) shouldBe None
   }
 
+  it should "check the write's own settings before asking the service for its configuration" in {
+    val offline = coordinates.copy(ingestionUrl = Some("https://ingest-unreachable.invalid"))
+    val bothMappings =
+      new SparkIngestionProperties(csvMapping = mapping, csvMappingNameReference = "m")
+    IngestV2TestHooks.failInsteadOfFallback = true
+    try {
+      Seq(
+        options(userStorage =
+          Some(Array(new IngestionStorageParameters("https://s", "c", "", "sas")))) ->
+          "user-provided ingestion storage",
+        options(debug = KustoCustomDebugWriteOptions(ensureNoDuplicatedBlobs = true)) ->
+          "ensureNoDuplicatedBlobs",
+        options(props = Some(bothMappings)) -> "mapping reference").foreach { case (o, reason) =>
+        // Asking the unreachable service first would report that failure instead.
+        the[IllegalStateException] thrownBy KustoWriter
+          .planIngestV2(offline, auth, o) should have message
+          s"ingest-v2 was not used: ${IngestV2WriterOrchestrator.unsupportedReason(o).get}"
+        IngestV2WriterOrchestrator.unsupportedReason(o).get should include(reason)
+      }
+    } finally {
+      IngestV2TestHooks.reset()
+      IngestV2ConfigurationProvider.clearCache()
+    }
+  }
+
   "IngestionConfig" should "prefer ingest-v2 only for Rest ingestion with Lake upload, ignoring case" in {
     for {
       (ingestion, upload, expected) <- Seq(
@@ -768,13 +794,7 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
       IngestV2WriterOrchestrator.plan(coordinates, auth, o, c)
     val lakeConfig =
       config(uploadMethod = Some("Lake"), blobs = Seq.empty, lakes = Seq(workspaceLake))
-    val userStorage = Some(Array(new IngestionStorageParameters("https://s", "c", "", "sas")))
 
-    plan(options(writeMode = WriteMode.KustoStreaming)).isLeft shouldBe true
-    plan(options(userStorage = userStorage)).isLeft shouldBe true
-    plan(
-      options(debug =
-        KustoCustomDebugWriteOptions(ensureNoDuplicatedBlobs = true))).isLeft shouldBe true
     plan(
       options(),
       config(ingestionMethod = Some("Rest"), blobs = Seq.empty)).isLeft shouldBe true
@@ -785,10 +805,10 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
         adjustSchema = SchemaAdjustmentMode.GenerateDynamicCsvMapping),
       lakeConfig).isLeft shouldBe true
     plan(
-      options(props = Some(
-        new SparkIngestionProperties(
-          csvMapping = mapping,
-          csvMappingNameReference = "m")))).isLeft shouldBe true
+      options(
+        format = IngestionFormat.Parquet,
+        props = Some(new SparkIngestionProperties(csvMappingNameReference = "m"))),
+      lakeConfig).left.get should include("CSV mapping")
   }
 
   it should "write CSV when parquet is asked for but only storage containers exist" in {
@@ -1316,6 +1336,74 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
     reads shouldBe 4
   }
 
+  it should "limit how long real SDK errors without a status code are retried" in {
+    import com.azure.core.credential.{AccessToken, TokenCredential, TokenRequestContext}
+    import com.microsoft.azure.kusto.ingest.v2.builders.QueuedIngestClientBuilder
+    import com.microsoft.azure.kusto.ingest.v2.client.IngestionOperation
+    import reactor.core.publisher.Mono
+
+    @volatile var answers = List.empty[(Int, String)]
+    val server = com.sun.net.httpserver.HttpServer
+      .create(new java.net.InetSocketAddress("127.0.0.1", 0), 0)
+    server.createContext(
+      "/",
+      exchange => {
+        val (code, body) = answers.head
+        if (answers.tail.nonEmpty) answers = answers.tail
+        val bytes = body.getBytes(StandardCharsets.UTF_8)
+        if (bytes.nonEmpty) exchange.getResponseHeaders.add("Content-Type", "application/json")
+        exchange.sendResponseHeaders(code, if (bytes.isEmpty) -1 else bytes.length)
+        if (bytes.nonEmpty) exchange.getResponseBody.write(bytes)
+        exchange.close()
+      })
+    server.start()
+    try {
+      val credential = new TokenCredential {
+        override def getToken(r: TokenRequestContext) =
+          Mono.just(new AccessToken("t", OffsetDateTime.now().plusHours(1)))
+      }
+      val client = QueuedIngestClientBuilder
+        .create(s"http://127.0.0.1:${server.getAddress.getPort}")
+        .withAuthentication(credential)
+        .build()
+      try {
+        def waitFor(maxUnknown: Duration, script: (Int, String)*): Unit = {
+          answers = script.toList
+          IngestV2StatusTracker.waitForCompletion(
+            Seq(IngestV2SubmittedOperation("op", "db", "t", "QUEUED", 1)),
+            Duration.ofSeconds(20),
+            "req",
+            (o: IngestionOperation) => client.getOperationSummaryAsyncJava(o),
+            _ => Thread.sleep(10),
+            maxUnknown)
+        }
+        val succeeded = 200 -> """{"status":{"succeeded":1}}"""
+        val json = """{"error":{"code":"c","@permanent":true}}"""
+        // Not a StatusResponse, so the SDK reports no code and quotes this body.
+        val misleading = "{\"status\":503,\"x\":\"\nResponse status `401 Unauthorized`\"}"
+
+        Seq(400, 401, 403, 404).foreach { code =>
+          withClue(s"empty $code: ") {
+            val e = the[IllegalStateException] thrownBy waitFor(Duration.ZERO, code -> "")
+            e.getMessage should include(s"Response status `$code")
+          }
+        }
+        // On a 401 the SDK gets a new token and asks once more within the same call.
+        Seq(400, 401, 403).foreach { code =>
+          withClue(s"$code with a body: ") {
+            val e =
+              the[com.microsoft.azure.kusto.ingest.v2.common.exceptions.IngestException] thrownBy
+                waitFor(Duration.ofMinutes(5), code -> json, code -> json, succeeded)
+            e.getFailureCode shouldBe code
+          }
+        }
+        // An empty 401 on both of those attempts can still clear up on a later call.
+        waitFor(Duration.ofMinutes(5), 401 -> "", 401 -> "", 401 -> "", succeeded)
+        waitFor(Duration.ZERO, 429 -> "", 503 -> "", 503 -> json, 503 -> misleading, succeeded)
+      } finally IngestV2SdkLifecycle.close(client)
+    } finally server.stop(0)
+  }
+
   it should "give up at the deadline with the last error" in {
     val op = Seq(IngestV2SubmittedOperation("op", "db", "t", "QUEUED", 1))
     a[java.util.concurrent.TimeoutException] should be thrownBy IngestV2StatusTracker
@@ -1356,6 +1444,16 @@ class IngestV2UnitTests extends AnyFlatSpec with Matchers {
         Failure(new java.util.concurrent.TimeoutException())
       }
       .isFailure shouldBe true
+    calls shouldBe 1
+    calls = 0
+    IngestV2ConfigurationProvider
+      .withRetries(3, Duration.ZERO) {
+        calls += 1
+        scala.util.Try(IngestV2Authentication
+          .createTokenCredential(KustoUserPromptAuthentication("tenant"), "https://dm"))
+      }
+      .failed
+      .get shouldBe an[UnsupportedOperationException]
     calls shouldBe 1
   }
 

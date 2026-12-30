@@ -89,65 +89,74 @@ object IngestV2WriterOrchestrator {
         .setHost(KDSU.IngestPrefix + new URI(coordinates.clusterUrl).getHost)
         .toString)
 
-  /** Returns the plan, or why this write must use the existing path. */
+  /** Why the write's own settings need the existing path; asks the service nothing. */
+  def unsupportedReason(writeOptions: WriteOptions): Option[String] =
+    if (writeOptions.writeMode == WriteMode.KustoStreaming) {
+      Some("streaming writes always use the existing path")
+    } else if (writeOptions.maybeIngestionBlobStorage.exists(_.nonEmpty)) {
+      Some("a user-provided ingestion storage is set")
+    } else if (writeOptions.kustoCustomDebugWriteOptions.ensureNoDuplicatedBlobs) {
+      Some("ensureNoDuplicatedBlobs is set")
+    } else {
+      // What CSV cannot send, Parquet cannot either; `plan` adds the Parquet-only limits.
+      IngestV2RequestProperties.unsupportedReason(
+        writeOptions.maybeSparkIngestionProperties,
+        IngestionFormat.CSV)
+    }
+
+  /**
+   * Returns the plan, or why this write must use the existing path. The write's own settings are
+   * checked before, by [[unsupportedReason]].
+   */
   def plan(
       coordinates: KustoCoordinates,
       authentication: KustoAuthentication,
       writeOptions: WriteOptions,
       config: IngestionConfig): Either[String, Plan] = {
-    val debug = writeOptions.kustoCustomDebugWriteOptions
     val dm = dmUrl(coordinates)
-    if (writeOptions.writeMode == WriteMode.KustoStreaming) {
-      Left("streaming writes always use the existing path")
-    } else if (writeOptions.maybeIngestionBlobStorage.exists(_.nonEmpty)) {
-      Left("a user-provided ingestion storage is set")
-    } else if (debug.ensureNoDuplicatedBlobs) {
-      Left("ensureNoDuplicatedBlobs is set")
-    } else {
-      Try(config.selectUploadTargets()) match {
-        case Failure(e) => Left(IngestV2Redaction.redact(e.getMessage))
-        case Success(targets) =>
-          val format = effectiveFormat(writeOptions.ingestionFormat, targets)
-          val generatesCsvMapping =
-            writeOptions.adjustSchema == SchemaAdjustmentMode.GenerateDynamicCsvMapping ||
-              debug.addSourceLocationTransform
-          val untrustedLakeFolder =
-            if (targets.isLake) targets.paths.find(p => !isTrustedLakeFolder(p)) else None
-          if (untrustedLakeFolder.isDefined) {
-            Left(
-              "the service returned a lake folder that is not on a known OneLake host: " +
-                Try(new URI(untrustedLakeFolder.get).getHost).getOrElse("<invalid URL>"))
-          } else if (format == IngestionFormat.CSV && targets.isLake && writeOptions.storageTokenProvider.isEmpty) {
-            Left(
-              "the service asks for OneLake uploads but no storage token provider " +
-                "(storageTokenProviderClasspath) is configured")
-          } else if (format == IngestionFormat.Parquet && generatesCsvMapping) {
-            Left("a generated CSV mapping cannot be used with the parquet ingestion format")
-          } else {
-            IngestV2RequestProperties.unsupportedReason(
-              writeOptions.maybeSparkIngestionProperties,
-              format) match {
-              case Some(reason) => Left(reason)
-              case None =>
-                Try {
-                  if (format == IngestionFormat.CSV && targets.isLake) {
-                    writeOptions.storageTokenProvider.foreach {
-                      case provider: LazyStorageTokenProvider => provider.initialize()
-                      case _ =>
-                    }
+    Try(config.selectUploadTargets()) match {
+      case Failure(e) => Left(IngestV2Redaction.redact(e.getMessage))
+      case Success(targets) =>
+        val format = effectiveFormat(writeOptions.ingestionFormat, targets)
+        val generatesCsvMapping =
+          writeOptions.adjustSchema == SchemaAdjustmentMode.GenerateDynamicCsvMapping ||
+            writeOptions.kustoCustomDebugWriteOptions.addSourceLocationTransform
+        val untrustedLakeFolder =
+          if (targets.isLake) targets.paths.find(p => !isTrustedLakeFolder(p)) else None
+        if (untrustedLakeFolder.isDefined) {
+          Left(
+            "the service returned a lake folder that is not on a known OneLake host: " +
+              Try(new URI(untrustedLakeFolder.get).getHost).getOrElse("<invalid URL>"))
+        } else if (format == IngestionFormat.CSV && targets.isLake && writeOptions.storageTokenProvider.isEmpty) {
+          Left(
+            "the service asks for OneLake uploads but no storage token provider " +
+              "(storageTokenProviderClasspath) is configured")
+        } else if (format == IngestionFormat.Parquet && generatesCsvMapping) {
+          Left("a generated CSV mapping cannot be used with the parquet ingestion format")
+        } else {
+          // The format is only known now, so a CSV mapping on a Parquet write is found here.
+          IngestV2RequestProperties.unsupportedReason(
+            writeOptions.maybeSparkIngestionProperties,
+            format) match {
+            case Some(reason) => Left(reason)
+            case None =>
+              Try {
+                if (format == IngestionFormat.CSV && targets.isLake) {
+                  writeOptions.storageTokenProvider.foreach {
+                    case provider: LazyStorageTokenProvider => provider.initialize()
+                    case _ =>
                   }
-                  IngestV2ClientCache
-                    .withClient(dm, authentication, writeOptions.timeout)(_ => ())
-                } match {
-                  case Failure(e: IngestV2CacheTimeoutException) => throw e
-                  case Failure(e) =>
-                    Left(
-                      s"could not create the ingest-v2 client: ${IngestV2Redaction.describe(e)}")
-                  case Success(_) => Right(Plan(dm, config, targets, format, authentication))
                 }
-            }
+                IngestV2ClientCache
+                  .withClient(dm, authentication, writeOptions.timeout)(_ => ())
+              } match {
+                case Failure(e: IngestV2CacheTimeoutException) => throw e
+                case Failure(e) =>
+                  Left(s"could not create the ingest-v2 client: ${IngestV2Redaction.describe(e)}")
+                case Success(_) => Right(Plan(dm, config, targets, format, authentication))
+              }
           }
-      }
+        }
     }
   }
 

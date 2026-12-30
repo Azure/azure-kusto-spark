@@ -163,20 +163,26 @@ object KustoWriter {
       val dmUrl = v2.IngestV2WriterOrchestrator.dmUrl(tableCoordinates)
       val v2Authentication = v2.IngestV2Authentication.prepare(authentication)
       val decision = Try {
-        v2.IngestV2ConfigurationProvider.getConfiguration(dmUrl, v2Authentication) match {
-          case Failure(e) =>
-            Left(
-              "the ingestion configuration could not be read: " + v2.IngestV2Redaction.describe(
-                e))
-          case Success(config) if !config.isV2Preferred =>
-            Left(
-              s"the service does not ask for both REST ingestion and OneLake uploads ($config)")
-          case Success(config) =>
-            v2.IngestV2WriterOrchestrator.plan(
-              tableCoordinates,
-              v2Authentication,
-              writeOptions,
-              config)
+        // Checked first: these writes do not need the service's configuration.
+        v2.IngestV2WriterOrchestrator.unsupportedReason(writeOptions) match {
+          case Some(reason) => Left(reason)
+          case None =>
+            v2.IngestV2ConfigurationProvider.getConfiguration(dmUrl, v2Authentication) match {
+              case Failure(e) =>
+                Left(
+                  "the ingestion configuration could not be read: " + v2.IngestV2Redaction
+                    .describe(e))
+              case Success(config) if !config.isV2Preferred =>
+                Left(
+                  "the service does not ask for both REST ingestion and OneLake uploads " +
+                    s"($config)")
+              case Success(config) =>
+                v2.IngestV2WriterOrchestrator.plan(
+                  tableCoordinates,
+                  v2Authentication,
+                  writeOptions,
+                  config)
+            }
         }
       }.recover {
         case e: v2.IngestV2CacheTimeoutException => throw e

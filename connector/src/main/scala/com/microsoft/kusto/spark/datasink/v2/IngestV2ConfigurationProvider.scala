@@ -147,6 +147,8 @@ object IngestV2ConfigurationProvider {
     case _: TimeoutException => false
     case _: InterruptedException => false
     case _: IllegalArgumentException => false
+    // An authentication type ingest-v2 cannot use.
+    case _: UnsupportedOperationException => false
     case _ => true
   }
 

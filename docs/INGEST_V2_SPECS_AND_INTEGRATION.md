@@ -20,10 +20,11 @@ The path is **off by default**. Open-source users keep the existing ingestion pa
 ```
 enableIngestV2 = false                         -> existing path
 writeMode = KustoStreaming                     -> existing path (the configuration API is not called)
+a write setting marked (*) below               -> existing path (the configuration API is not called)
 GET {dm}/v1/rest/ingestion/configuration fails -> existing path
 service does not ask for both "Rest" ingestion
   and "Lake" upload (case-insensitive)         -> existing path
-a setting ingest-v2 cannot honour (below)      -> existing path
+any other setting below                        -> existing path
 otherwise                                      -> ingest-v2
 ```
 
@@ -43,12 +44,12 @@ The SDK client reads its configuration from this same cache.
 
 Settings that keep the existing path:
 
-- a user-provided ingestion storage (`ingestionStorage`)
-- `ensureNoDuplicatedBlobs`
+- (*) a user-provided ingestion storage (`kustoIngestionStorageContainer`)
+- (*) `ensureNoDuplicatedBlobs`
 - an authentication ingest-v2 cannot use (for example user-prompt authentication)
 - the service returned lake folders but no `storageTokenProviderClasspath` is configured (CSV)
-- both an inline CSV mapping and a mapping reference
-- an inline CSV mapping not in the connector's JSON form (`columnName`, `columnType`, `properties`)
+- (*) both an inline CSV mapping and a mapping reference
+- (*) an inline CSV mapping not in the connector's JSON form (`columnName`, `columnType`, `properties`)
 - a lake folder that is not `https` on a known OneLake host: the hosts already trusted by the
   read side (`ContainerProvider.isSupportedApiOneLakeHost`), or a Private Link workspace host `{workspaceid}.z{xy}.{dfs|blob|onelake}.fabric.microsoft.com`
   (with an optional environment prefix such as `daily-`). Tokens are never sent to other hosts.
@@ -101,7 +102,11 @@ exactly as in the existing path. Only the "upload and ingest" step changes.
 6. **Transactional mode** waits for every operation, using one deadline for all of them
    (`timeout`). Status is read in parallel groups of 32; the write fails as soon as a group shows
    a failed or canceled blob or a permanent error (HTTP 400/401/403). An operation the service
-   does not know yet (404 or all counts zero) is retried, but fails after 15 minutes.
+   does not know yet (404 or all counts zero) is retried, but fails after 15 minutes of such
+   answers in a row (another error, like a 503, starts the count again). The same limit applies
+   to a 400/401/403 without a JSON body, like the service's 401 for an expired token, because a
+   new token may still arrive. (The SDK hides the status of an empty answer that is marked as
+   JSON; only `timeout` limits that one.)
    Then, like `FinalizeHelper`, merge is
    disabled on the staging table, extents are moved to the target and the staging table is dropped.
    If nothing was submitted, polling and the move are skipped and the staging table is dropped.
