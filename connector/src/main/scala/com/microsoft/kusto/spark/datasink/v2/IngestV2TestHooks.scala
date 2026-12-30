@@ -3,6 +3,8 @@
 
 package com.microsoft.kusto.spark.datasink.v2
 
+import com.microsoft.kusto.spark.datasink.IngestionFormat
+
 /**
  * Test-only switches, so end-to-end tests can run the ingest-v2 path against clusters whose
  * configuration does not ask for it, and see ingest-v2 failures instead of a silent fallback.
@@ -15,6 +17,11 @@ private[kusto] object IngestV2TestHooks {
   /** Fails a task right after the service accepted its blobs (local-mode tests only). */
   @volatile var failAfterSubmit: Boolean = false
 
+  /**
+   * The format of the last ingest-v2 write on this driver, and whether it went to lake folders.
+   */
+  @volatile var lastWrite: Option[(IngestionFormat.IngestionFormat, Boolean)] = None
+
   /** The last staging table kept (with an auto-delete policy) after a failed write. */
   @volatile var lastKeptStagingTable: Option[String] = None
 
@@ -22,6 +29,7 @@ private[kusto] object IngestV2TestHooks {
     configOverride = None
     failInsteadOfFallback = false
     failAfterSubmit = false
+    lastWrite = None
     lastKeptStagingTable = None
   }
 }
