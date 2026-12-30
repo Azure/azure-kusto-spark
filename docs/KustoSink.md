@@ -105,6 +105,8 @@ All the options that can be used in the Kusto Sink can be found in KustoSinkOpti
 
     - dropByTags, ingestByTags, additionalTags, ingestIfNotExists: util.ArrayList[String] -
       Tags list to add to the extents. Read [kusto docs - extents](https://docs.microsoft.com/azure/kusto/management/extents-overview#ingest-by-extent-tags)
+      `ingestIfNotExists` skips the whole write when the target table already has a matching `ingest-by` tag. The streaming sink
+      rejects it, because every micro-batch reuses the same tags (see [Streaming Sink](#streaming-sink-writestream-command)).
 
     - creationTime: DateTime - sets the extents creationTime value to this date
 
@@ -241,6 +243,10 @@ df.write
 ## Streaming Sink: 'writeStream' command
 
 Kusto Sink Connector was adapted to support writing from a streaming source to a Kusto table.
+
+> **Note** - The streaming sink does not accept `ingestIfNotExists` in the ingestion properties. Every micro-batch uses the
+> same options, so once a batch writes a matching `ingest-by` tag, every later batch would be skipped. To deduplicate
+> per batch, use `foreachBatch` and build tags that include the batch id.
 
 ### Command Syntax
   ```scala

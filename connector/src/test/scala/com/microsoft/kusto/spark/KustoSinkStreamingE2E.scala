@@ -46,7 +46,7 @@ class KustoSinkStreamingE2E extends AnyFlatSpec with BeforeAndAfterAll {
     .add("colA", StringType, nullable = true)
     .add("colB", IntegerType, nullable = true)
 
-  "KustoStreamingSinkSyncWithTableCreateAndIngestIfNotExist" should "ingest structured data to a Kusto cluster" taggedAs KustoE2E in {
+  "KustoStreamingSinkSyncWithTableCreateAndIngestByTags" should "ingest structured data to a Kusto cluster" taggedAs KustoE2E in {
     val prefix = "KustoStreamingSparkE2E_Ingest"
     val table = s"${prefix}_${UUID.randomUUID().toString.replace("-", "_")}"
     val engineKcsb = ConnectionStringBuilder.createWithAadAccessTokenAuthentication(
@@ -67,7 +67,6 @@ class KustoSinkStreamingE2E extends AnyFlatSpec with BeforeAndAfterAll {
     val tags = new java.util.ArrayList[String]()
     tags.add("tagytag")
     sp.ingestByTags = tags
-    sp.ingestIfNotExists = tags
 
     spark.conf.set("spark.sql.streaming.checkpointLocation", "target/temp/checkpoint")
 

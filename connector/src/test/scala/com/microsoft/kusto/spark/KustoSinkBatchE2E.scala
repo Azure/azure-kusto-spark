@@ -14,6 +14,7 @@ import com.microsoft.kusto.spark.datasink.{
   KustoSinkOptions,
   SchemaAdjustmentMode,
   SinkTableCreationMode,
+  SparkIngestionProperties,
   WriteMode
 }
 import com.microsoft.kusto.spark.datasource.{KustoSourceOptions, ReadMode}
@@ -444,6 +445,43 @@ class KustoSinkBatchE2E extends AnyFlatSpec with BeforeAndAfterAll {
       .option(KustoSinkOptions.KUSTO_WRITE_ENABLE_ASYNC, "true")
       .mode(SaveMode.Append)
       .save()
+
+    KustoTestUtils.validateResultsAndCleanup(
+      kustoAdminClient,
+      table,
+      kustoTestConnectionOptions.database,
+      expectedNumberOfRows,
+      timeoutMs,
+      tableCleanupPrefix = prefix)
+  }
+
+  "KustoBatchSinkIngestIfNotExists" should "skip a second write whose ingest-by tag is already in the table" taggedAs KustoE2E in {
+    val df = rows.toDF("name", "value")
+    val prefix = "KustoBatchSinkE2EIngestIfNotExists"
+    val table = KustoQueryUtils.simplifyName(s"${prefix}_${UUID.randomUUID()}")
+    val engineKcsb = ConnectionStringBuilder.createWithAadAccessTokenAuthentication(
+      kustoTestConnectionOptions.cluster,
+      kustoTestConnectionOptions.accessToken)
+    val kustoAdminClient = ClientFactory.createClient(engineKcsb)
+    kustoAdminClient.executeMgmt(
+      kustoTestConnectionOptions.database,
+      generateTempTableCreateCommand(table, columnsTypesAndNames = "ColA:string, ColB:int"))
+
+    val tag = s"spark-e2e-${UUID.randomUUID()}"
+    val props = new SparkIngestionProperties(
+      ingestByTags = java.util.Arrays.asList(tag),
+      ingestIfNotExists = java.util.Arrays.asList(tag))
+    (1 to 2).foreach { _ =>
+      df.write
+        .format("com.microsoft.kusto.spark.datasource")
+        .option(KustoSinkOptions.KUSTO_CLUSTER, kustoTestConnectionOptions.cluster)
+        .option(KustoSinkOptions.KUSTO_DATABASE, kustoTestConnectionOptions.database)
+        .option(KustoSinkOptions.KUSTO_TABLE, table)
+        .option(KustoSinkOptions.KUSTO_ACCESS_TOKEN, kustoTestConnectionOptions.accessToken)
+        .option(KustoSinkOptions.KUSTO_SPARK_INGESTION_PROPERTIES_JSON, props.toString)
+        .mode(SaveMode.Append)
+        .save()
+    }
 
     KustoTestUtils.validateResultsAndCleanup(
       kustoAdminClient,
